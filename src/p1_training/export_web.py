@@ -2,7 +2,7 @@
 
 All three artifact families are exported from the SAME trained checkpoint so that:
 - ``flame_model.bin`` (FLM1) bakes THAT subject's ``shape`` (300) + ``static_offset`` (5143x3).
-- ``gv_avatar.bin`` (GVA1) holds triangle-bound local Gaussians + SH0/SH1 + face ``binding``.
+- ``gv_avatar.bin`` (GVA2) holds triangle-bound local Gaussians + full SH0..SH3 + face ``binding``.
 - ``drive_*.bin`` (DRV1) holds per-frame 118-D **post-training finetuned** FLAME pose/expression
   vectors from ``g.flame_param`` (matching Colab's export logic).
 
@@ -83,11 +83,11 @@ def pack_gv_avatar_bytes(
     local_scale: NDArray[np.float32],
     opacity: NDArray[np.float32],
     dc: NDArray[np.float32],
-    sh1_channel_major: NDArray[np.float32],
+    sh_rest_channel_major: NDArray[np.float32],
     binding: NDArray[np.int32],
     num_faces: int,
 ) -> bytes:
-    """Serialize triangle-bound GaussianAvatars parameters into the ``GVA1`` binary format.
+    """Serialize triangle-bound GaussianAvatars parameters into the ``GVA2`` binary format.
 
     Args:
         local_xyz: Local Gaussian centers ``(N, 3)``.
@@ -95,15 +95,16 @@ def pack_gv_avatar_bytes(
         local_scale: Exp-activated local scales ``(N, 3)``.
         opacity: Sigmoid-activated opacities ``(N,)``.
         dc: Raw SH0 DC coefficients ``(N, 3)``.
-        sh1_channel_major: Channel-major SH1 coefficients ``(N, 9)``.
+        sh_rest_channel_major: Channel-major SH1..SH3 coefficients ``(N, 45)``
+            laid out as ``[R k0..k14, G k0..k14, B k0..k14]``.
         binding: Bound FLAME triangle indices ``(N,)``.
         num_faces: Total FLAME triangle count.
 
     Returns:
-        Raw bytes starting with ``b"GVA1"``.
+        Raw bytes starting with ``b"GVA2"``.
     """
     n_splats = int(local_xyz.shape[0])
-    header = WebBinaryMagic.GV_AVATAR.value.encode("ascii") + struct.pack(
+    header = WebBinaryMagic.GV_AVATAR_SH3.value.encode("ascii") + struct.pack(
         "<3I", n_splats, num_faces, 0
     )
     parts = [
@@ -113,7 +114,7 @@ def pack_gv_avatar_bytes(
         np.ascontiguousarray(local_scale, dtype="<f4").tobytes(),
         np.ascontiguousarray(opacity.reshape(n_splats), dtype="<f4").tobytes(),
         np.ascontiguousarray(dc.reshape(n_splats, 3), dtype="<f4").tobytes(),
-        np.ascontiguousarray(sh1_channel_major.reshape(n_splats, 9), dtype="<f4").tobytes(),
+        np.ascontiguousarray(sh_rest_channel_major.reshape(n_splats, 45), dtype="<f4").tobytes(),
         np.ascontiguousarray(binding.reshape(n_splats), dtype="<i4").tobytes(),
     ]
     return b"".join(parts)
@@ -267,8 +268,7 @@ def export_web_bundle(
         rest = cast(
             NDArray[np.float32], model._features_rest.detach().cpu().numpy().astype(np.float32)
         )
-        sh1 = np.concatenate([rest[:, 0:1, :], rest[:, 1:2, :], rest[:, 2:3, :]], axis=1)
-        sh1_cm = sh1.transpose(0, 2, 1).reshape(n_splats, int(FlameTopologyConst.SH1_COEFF_COUNT))
+        sh_rest_cm = rest.transpose(0, 2, 1).reshape(n_splats, 45)
         binding = cast(NDArray[np.int32], model.binding.detach().cpu().numpy().astype(np.int32))
         gv_avatar_path = paths.web_out_dir / "gv_avatar.bin"
         gv_avatar_path.write_bytes(
@@ -278,7 +278,7 @@ def export_web_bundle(
                 local_scale=local_scale,
                 opacity=opacity,
                 dc=dc,
-                sh1_channel_major=sh1_cm.astype(np.float32),
+                sh_rest_channel_major=sh_rest_cm.astype(np.float32),
                 binding=binding,
                 num_faces=num_faces,
             )
@@ -307,8 +307,12 @@ def export_web_bundle(
         ).astype(np.float32)
 
         drive_paths: dict[str, Path] = {}
+        neutral_row = all_118[0:1].copy()
+        # Orbit-frame expr/jaw/eyes are unconstrained during finetuning and drift off-neutral.
+        neutral_row[:, :n_expr] = 0.0
+        neutral_row[:, n_expr + 6 : n_expr + 15] = 0.0
         neutral_path = paths.web_out_dir / "drive_neutral.bin"
-        neutral_path.write_bytes(pack_drive_track_bytes(all_118[0:1]))
+        neutral_path.write_bytes(pack_drive_track_bytes(neutral_row))
         drive_paths["neutral"] = neutral_path
 
         has_legacy = any(t.take_name in LEGACY_WEB_TAKE_FILENAMES for t in manifest.takes)

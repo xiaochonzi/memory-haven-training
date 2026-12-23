@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import cast
 
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 from tqdm import tqdm
 
@@ -57,7 +58,7 @@ def generate_alpha_maps(
                 _, _, *rec = model(rgb, *rec, downsample_ratio)
                 remaining_warmup -= 1
             _, pha, *rec = model(rgb, *rec, downsample_ratio)
-        alpha_arr = cast(np.ndarray, (pha[0, 0] * 255.0).cpu().numpy()).astype(np.uint8)
+        alpha_arr = cast(NDArray[np.uint8], (pha[0, 0] * 255.0).cpu().numpy()).astype(np.uint8)
         Image.fromarray(alpha_arr).save(out_dir / f"{fp.stem}.jpg")
 
     return len(files)

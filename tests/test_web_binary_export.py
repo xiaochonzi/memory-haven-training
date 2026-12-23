@@ -1,4 +1,4 @@
-"""Unit tests for WebGL2 FLAME binary packers (FLM1 / GVA1 / DRV1) and live web asset parity."""
+"""Unit tests for WebGL2 FLAME binary packers (FLM1 / GVA2 / DRV1) and live web asset parity."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from p1_training.paths import DEFAULT_WEB_FLAME_DIR
 
 
 def test_pack_binary_formats_round_trip() -> None:
-    """Verify FLM1, GVA1, and DRV1 binary headers and byte sizes match flameAvatar.ts."""
+    """Verify FLM1, GVA2, and DRV1 binary headers and byte sizes match flameAvatar.ts."""
     nv, nf, nj, nexpr, npose = 10, 4, 5, 3, 2
     flm_bytes = pack_flame_model_bytes(
         v_shaped_fixed=np.zeros((nv, 3), dtype=np.float32),
@@ -39,13 +39,13 @@ def test_pack_binary_formats_round_trip() -> None:
         local_scale=np.ones((n_splats, 3), dtype=np.float32),
         opacity=np.full((n_splats,), 0.5, dtype=np.float32),
         dc=np.zeros((n_splats, 3), dtype=np.float32),
-        sh1_channel_major=np.zeros((n_splats, 9), dtype=np.float32),
+        sh_rest_channel_major=np.zeros((n_splats, 45), dtype=np.float32),
         binding=np.arange(n_splats, dtype=np.int32) % nf,
         num_faces=nf,
     )
-    assert gva_bytes[:4] == WebBinaryMagic.GV_AVATAR.value.encode("ascii")
+    assert gva_bytes[:4] == WebBinaryMagic.GV_AVATAR_SH3.value.encode("ascii")
     assert struct.unpack("<3I", gva_bytes[4:16]) == (n_splats, nf, 0)
-    assert len(gva_bytes) == 16 + n_splats * (3 + 4 + 3 + 1 + 3 + 9 + 1) * 4
+    assert len(gva_bytes) == 16 + n_splats * (3 + 4 + 3 + 1 + 3 + 45 + 1) * 4
 
     drv_arr = np.zeros((5, int(FlameTopologyConst.DRIVE_STRIDE)), dtype=np.float32)
     drv_bytes = pack_drive_track_bytes(drv_arr)
@@ -62,10 +62,12 @@ def test_live_web_flame_binaries_match_exporter_layout() -> None:
         return
 
     gv_bytes = gv_path.read_bytes()
-    assert gv_bytes[:4] == b"GVA1"
+    magic = gv_bytes[:4]
+    assert magic in (b"GVA1", b"GVA2")
     n_splats, nf, _ = struct.unpack("<3I", gv_bytes[4:16])
     assert nf == int(FlameTopologyConst.NUM_FACES)
-    assert len(gv_bytes) == 16 + n_splats * 24 * 4
+    per_splat_floats = 60 if magic == b"GVA2" else 24
+    assert len(gv_bytes) == 16 + n_splats * per_splat_floats * 4
 
     fm_bytes = fm_path.read_bytes()
     assert fm_bytes[:4] == b"FLM1"

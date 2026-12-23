@@ -41,6 +41,7 @@ class WebBinaryMagic(StrEnum):
 
     FLAME_MODEL = "FLM1"
     GV_AVATAR = "GVA1"
+    GV_AVATAR_SH3 = "GVA2"
     DRIVE_TRACK = "DRV1"
 
 
@@ -55,6 +56,7 @@ class FlameTopologyConst(IntEnum):
     NUM_POSE_BASIS = 36
     DRIVE_STRIDE = 118
     SH1_COEFF_COUNT = 9
+    SH_REST_COEFF_COUNT = 45
 
 
 class TrackingConst(IntEnum):
