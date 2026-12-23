@@ -162,6 +162,8 @@ def _build_subproc_env(paths: P1PipelinePaths) -> dict[str, str]:
     env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing}" if existing else src_root
     env["P1_FLAME_ASSETS_DIR"] = str(paths.flame_assets_dir)
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", PYTORCH_CUDA_ALLOC_CONF_VALUE)
+    # Colab exports an ipykernel-only backend that matplotlib rejects in plain subprocesses.
+    env["MPLBACKEND"] = "Agg"
     return env
 
 
