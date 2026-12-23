@@ -11,6 +11,7 @@ from scipy.spatial.transform import Rotation
 from p1_training.merge import (
     composite_over_white,
     compute_umeyama_similarity,
+    convert_orbit_c2w_to_upright_world,
     transform_flame_pose_to_orbit,
 )
 
@@ -86,3 +87,23 @@ def test_composite_over_white_rgba_and_rgb_mask(tmp_path: Path) -> None:
     out_rgb = np.asarray(composite_over_white(Image.fromarray(rgb, mode="RGB"), mask_path))
     np.testing.assert_array_equal(out_rgb[0, 0], [100, 50, 0])
     np.testing.assert_array_equal(out_rgb[3, 0], [255, 255, 255])
+
+
+def test_convert_orbit_c2w_to_upright_world_restores_upright_projection() -> None:
+    """Legacy Stage-F orbit c2w (COLMAP world) must be flipped into upright FLAME world."""
+    flip = np.diag([1.0, -1.0, -1.0, 1.0])
+    # Upright world camera at +Z looking toward origin (OpenGL axes right/up/back = X/Y/Z).
+    upright_stored = np.eye(4, dtype=np.float64)
+    upright_stored[:3, 3] = [0.0, 0.0, 0.5]
+    legacy_stored = flip @ upright_stored
+
+    fixed = convert_orbit_c2w_to_upright_world(legacy_stored)
+    np.testing.assert_allclose(fixed, upright_stored, atol=1e-12)
+
+    # GaussianAvatars reader flips camera axes 1:3 again to OpenCV right/down/forward.
+    gv_c2w = fixed.copy()
+    gv_c2w[:3, 1:3] *= -1.0
+    w2c = np.linalg.inv(gv_c2w)
+    p_cam = w2c[:3, :3] @ np.array([0.0, 0.1, 0.0]) + w2c[:3, 3]
+    assert p_cam[2] > 0.0
+    assert p_cam[1] < 0.0  # upright +Y point lands above image center

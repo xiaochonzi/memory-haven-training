@@ -55,7 +55,7 @@ packages = ["src/p1_training", "src/vhap", "src/gaussian_avatars"]
 line-length = 100
 target-version = "py310"
 src = ["src/p1_training", "tests"]
-extend-exclude = ["src/vhap", "src/gaussian_avatars", "workspace", "assets"]
+extend-exclude = ["*.md", "src/vhap", "src/gaussian_avatars", "workspace", "assets"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "UP", "B", "SIM"]

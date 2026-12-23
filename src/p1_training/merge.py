@@ -23,6 +23,31 @@ from p1_training.assets import require_flame_assets
 from p1_training.enums import JPEG_SAVE_QUALITY, WHITE_BG_VALUE, FlameTopologyConst
 from p1_training.schemas import MergeManifest, P1PipelinePaths, TakeTimestepRange
 
+UPRIGHT_WORLD_FRAME = "upright_flame"
+UPRIGHT_WORLD_FLIP: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
+
+
+def convert_orbit_c2w_to_upright_world(
+    transform_matrix: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Convert Stage-F orbit ``c2w`` (COLMAP world, OpenGL camera axes) to upright FLAME world.
+
+    Stage F fitted FLAME ``00000.npz`` in upright coords (``+X`` right, ``+Y`` up, ``+Z`` front)
+    while orbit cameras kept the COLMAP world frame (``+Y`` down, ``+Z`` back), making orbit views
+    appear inverted above the FLAME head. Left-multiplying by ``diag(1,-1,-1,1)`` re-expresses all
+    orbit cameras in the upright world used by FLAME and VHAP.
+    Args:
+        transform_matrix: 4x4 camera-to-world matrix as stored in transforms_train.json.
+
+    Returns:
+        Converted 4x4 camera-to-world matrix in the upright FLAME world.
+    """
+    mat = np.asarray(transform_matrix, dtype=np.float64)
+    if mat.shape != (4, 4):
+        msg = f"Expected 4x4 camera transform matrix, got {mat.shape}"
+        raise ValueError(msg)
+    return UPRIGHT_WORLD_FLIP @ mat
+
 
 def compute_umeyama_similarity(
     src_points: NDArray[np.float64],
@@ -242,6 +267,7 @@ def merge_orbit_and_dynamic_takes(
         raise FileNotFoundError(msg)
     orbit_doc = json.loads(orbit_tf_path.read_text(encoding="utf-8"))
     orbit_raw_frames: list[dict[str, object]] = list(orbit_doc["frames"])
+    orbit_world_frame = str(orbit_doc.get("world_frame", "colmap_legacy"))
 
     merged_frames: list[dict[str, object]] = []
     for idx, frame in enumerate(orbit_raw_frames):
@@ -256,6 +282,10 @@ def merge_orbit_and_dynamic_takes(
         new_frame["file_path"] = f"images/{out_img_name}"
         new_frame["flame_param_path"] = "flame_param/00000.npz"
         new_frame["timestep_index"] = 0
+        if orbit_world_frame != UPRIGHT_WORLD_FRAME:
+            new_frame["transform_matrix"] = convert_orbit_c2w_to_upright_world(
+                np.asarray(frame["transform_matrix"], dtype=np.float64)
+            ).tolist()
         new_frame.pop("fg_mask_path", None)
         merged_frames.append(new_frame)
 
