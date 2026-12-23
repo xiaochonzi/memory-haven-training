@@ -1,0 +1,21 @@
+# Python / uv / test caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.DS_Store
+
+# Training intermediate workspace & checkpoints
+workspace/
+
+# Licensed FLAME-2023 weights (downloaded via `p1-train --stage fetch-assets`)
+assets/flame/flame2023.pkl
+assets/flame/FLAME_masks.pkl
+assets/flame/generic_model.pkl
+assets/flame/FLAME_texture.npz

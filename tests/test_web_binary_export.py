@@ -1,0 +1,89 @@
+"""Unit tests for WebGL2 FLAME binary packers (FLM1 / GVA1 / DRV1) and live web asset parity."""
+
+from __future__ import annotations
+
+import struct
+
+import numpy as np
+
+from p1_training.enums import FlameTopologyConst, WebBinaryMagic
+from p1_training.export_web import (
+    pack_drive_track_bytes,
+    pack_flame_model_bytes,
+    pack_gv_avatar_bytes,
+)
+from p1_training.paths import DEFAULT_WEB_FLAME_DIR
+
+
+def test_pack_binary_formats_round_trip() -> None:
+    """Verify FLM1, GVA1, and DRV1 binary headers and byte sizes match flameAvatar.ts."""
+    nv, nf, nj, nexpr, npose = 10, 4, 5, 3, 2
+    flm_bytes = pack_flame_model_bytes(
+        v_shaped_fixed=np.zeros((nv, 3), dtype=np.float32),
+        expr_dirs=np.zeros((nexpr, nv * 3), dtype=np.float32),
+        posedirs=np.zeros((npose, nv * 3), dtype=np.float32),
+        j_regressor=np.zeros((nj, nv), dtype=np.float32),
+        lbs_weights=np.zeros((nv, nj), dtype=np.float32),
+        parents=np.array([-1, 0, 1, 1, 1], dtype=np.int32),
+        faces=np.zeros((nf, 3), dtype=np.int32),
+    )
+    assert flm_bytes[:4] == WebBinaryMagic.FLAME_MODEL.value.encode("ascii")
+    assert struct.unpack("<6I", flm_bytes[4:28]) == (nv, nf, nj, nexpr, npose, 0)
+    expected_flm_len = 28 + (nv * 3 * (1 + nexpr + npose) + nj * nv * 2 + nj + nf * 3) * 4
+    assert len(flm_bytes) == expected_flm_len
+
+    n_splats = 7
+    gva_bytes = pack_gv_avatar_bytes(
+        local_xyz=np.zeros((n_splats, 3), dtype=np.float32),
+        local_rot_wxyz=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_splats, 1)),
+        local_scale=np.ones((n_splats, 3), dtype=np.float32),
+        opacity=np.full((n_splats,), 0.5, dtype=np.float32),
+        dc=np.zeros((n_splats, 3), dtype=np.float32),
+        sh1_channel_major=np.zeros((n_splats, 9), dtype=np.float32),
+        binding=np.arange(n_splats, dtype=np.int32) % nf,
+        num_faces=nf,
+    )
+    assert gva_bytes[:4] == WebBinaryMagic.GV_AVATAR.value.encode("ascii")
+    assert struct.unpack("<3I", gva_bytes[4:16]) == (n_splats, nf, 0)
+    assert len(gva_bytes) == 16 + n_splats * (3 + 4 + 3 + 1 + 3 + 9 + 1) * 4
+
+    drv_arr = np.zeros((5, int(FlameTopologyConst.DRIVE_STRIDE)), dtype=np.float32)
+    drv_bytes = pack_drive_track_bytes(drv_arr)
+    assert drv_bytes[:4] == WebBinaryMagic.DRIVE_TRACK.value.encode("ascii")
+    assert struct.unpack("<2I", drv_bytes[4:12]) == (5, int(FlameTopologyConst.DRIVE_STRIDE))
+    assert len(drv_bytes) == 12 + 5 * int(FlameTopologyConst.DRIVE_STRIDE) * 4
+
+
+def test_live_web_flame_binaries_match_exporter_layout() -> None:
+    """Verify existing avatar-360-web/public/flame binaries match our exporter binary schema."""
+    gv_path = DEFAULT_WEB_FLAME_DIR / "gv_avatar.bin"
+    fm_path = DEFAULT_WEB_FLAME_DIR / "flame_model.bin"
+    if not (gv_path.is_file() and fm_path.is_file()):
+        return
+
+    gv_bytes = gv_path.read_bytes()
+    assert gv_bytes[:4] == b"GVA1"
+    n_splats, nf, _ = struct.unpack("<3I", gv_bytes[4:16])
+    assert nf == int(FlameTopologyConst.NUM_FACES)
+    assert len(gv_bytes) == 16 + n_splats * 24 * 4
+
+    fm_bytes = fm_path.read_bytes()
+    assert fm_bytes[:4] == b"FLM1"
+    nv, nf2, nj, nexpr, npose, _ = struct.unpack("<6I", fm_bytes[4:28])
+    assert (nv, nf2, nj, nexpr, npose) == (
+        int(FlameTopologyConst.NUM_VERTS),
+        int(FlameTopologyConst.NUM_FACES),
+        int(FlameTopologyConst.NUM_JOINTS),
+        int(FlameTopologyConst.NUM_EXPR_PARAMS),
+        int(FlameTopologyConst.NUM_POSE_BASIS),
+    )
+    assert len(fm_bytes) == 28 + (nv * 3 * (1 + nexpr + npose) + nj * nv * 2 + nj + nf2 * 3) * 4
+
+    for name in ("drive_neutral.bin", "drive_take2.bin", "drive_take5.bin"):
+        p = DEFAULT_WEB_FLAME_DIR / name
+        if p.is_file():
+            raw = p.read_bytes()
+            assert raw[:4] == b"DRV1"
+            t_count, stride = struct.unpack("<2I", raw[4:12])
+            assert stride == int(FlameTopologyConst.DRIVE_STRIDE)
+            assert len(raw) == 12 + t_count * stride * 4
