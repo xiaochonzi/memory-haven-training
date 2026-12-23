@@ -71,6 +71,8 @@ p1-training/
 
 ## 4. 常用命令
 
+> Colab 实操手册（环境/数据/启动/监控/回传/验收/坑）见 [`COLAB_RUNBOOK.md`](./COLAB_RUNBOOK.md)。
+
 ```bash
 # 本地开发/静态门禁（macOS / Linux 均可）
 cd p1-training
