@@ -36,20 +36,19 @@ uv pip install --python "$PY" --no-index --no-cache-dir pytorch3d \
 LAM_SPACE="https://huggingface.co/spaces/3DAIGC/LAM/resolve/main"
 WHEELS_DIR="$PROJECT_DIR/.venv/wheels"
 mkdir -p "$WHEELS_DIR"
-for pair in \
-  "new_wheels/diff_gaussian_rasterization-0.0.0-cp310-cp310-linux_x86_64.whl diff_gaussian_rasterization.whl" \
-  "wheels/simple_knn-0.0.0-cp310-cp310-linux_x86_64.whl simple_knn.whl" \
-  "wheels/nvdiffrast-0.3.3-cp310-cp310-linux_x86_64.whl nvdiffrast.whl" \
-  "wheels/chumpy-0.70-py3-none-any.whl chumpy.whl"; do
-  src="${pair%% *}"
-  dst="${pair##* }"
-  [ -f "$WHEELS_DIR/$dst" ] || curl -sSL --retry 3 -o "$WHEELS_DIR/$dst" "$LAM_SPACE/$src"
+for src in \
+  "new_wheels/diff_gaussian_rasterization-0.0.0-cp310-cp310-linux_x86_64.whl" \
+  "wheels/simple_knn-0.0.0-cp310-cp310-linux_x86_64.whl" \
+  "wheels/nvdiffrast-0.3.3-cp310-cp310-linux_x86_64.whl" \
+  "wheels/chumpy-0.70-py3-none-any.whl"; do
+  dst="$WHEELS_DIR/$(basename "$src")"
+  [ -f "$dst" ] || curl -sSL --retry 3 -o "$dst" "$LAM_SPACE/$src"
 done
-uv pip install --python "$PY" --force-reinstall \
-  "$WHEELS_DIR/diff_gaussian_rasterization.whl" \
-  "$WHEELS_DIR/simple_knn.whl" \
-  "$WHEELS_DIR/nvdiffrast.whl" \
-  "$WHEELS_DIR/chumpy.whl"
+uv pip install --python "$PY" --force-reinstall --no-deps \
+  "$WHEELS_DIR"/diff_gaussian_rasterization-*.whl \
+  "$WHEELS_DIR"/simple_knn-*.whl \
+  "$WHEELS_DIR"/nvdiffrast-*.whl \
+  "$WHEELS_DIR"/chumpy-*.whl
 
 # 4. VHAP STAR 68-point facial landmark detector + dlib
 uv pip install --python "$PY" dlib "git+https://github.com/ShenhanQian/STAR/"
