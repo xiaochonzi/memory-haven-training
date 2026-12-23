@@ -46,7 +46,8 @@ def loadCam(args, id, cam_info, resolution_scale):
                   image=cam_info.image, 
                   image_path=cam_info.image_path,
                   image_name=cam_info.image_name, uid=id, 
-                  timestep=cam_info.timestep, data_device=args.data_device)
+                  timestep=cam_info.timestep, data_device=args.data_device,
+                  mask_path=getattr(cam_info, "mask_path", None))
 
 def cameraList_from_camInfos(cam_infos, resolution_scale, args):
     camera_list = []

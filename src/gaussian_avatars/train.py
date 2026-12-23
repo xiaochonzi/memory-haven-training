@@ -118,16 +118,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if gaussians.binding != None:
             gaussians.select_mesh_by_timestep(viewpoint_cam.timestep)
 
-        # Render
+        # Render (with random background + foreground alpha de-haloing when fg_mask_path is provided)
         if (iteration - 1) == debug_from:
             pipe.debug = True
-        render_pkg = render(viewpoint_cam, gaussians, pipe, background)
+        has_fg_mask = getattr(viewpoint_cam, "gt_alpha_mask", None) is not None
+        bg_iter = (
+            torch.rand(3, dtype=torch.float32, device="cuda") if has_fg_mask else background
+        )
+        render_pkg = render(viewpoint_cam, gaussians, pipe, bg_iter)
         image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
 
         # Loss
         gt_image = viewpoint_cam.original_image.cuda()
-
         losses = {}
+        if has_fg_mask:
+            alpha_m = viewpoint_cam.gt_alpha_mask.cuda()
+            # Subtract white-composited halo (1 - alpha) and re-composite over random bg_iter
+            fg_premult = (gt_image - (1.0 - alpha_m)).clamp(0.0, 1.0)
+            gt_image = fg_premult + bg_iter[:, None, None] * (1.0 - alpha_m)
+            if render_pkg.get("alpha") is not None:
+                losses['alpha'] = l1_loss(render_pkg["alpha"], alpha_m) * 0.15
+
         losses['l1'] = l1_loss(image, gt_image) * (1.0 - opt.lambda_dssim)
         losses['ssim'] = (1.0 - ssim(image, gt_image)) * opt.lambda_dssim
 

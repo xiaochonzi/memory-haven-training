@@ -24,6 +24,7 @@ from p1_training.enums import JPEG_SAVE_QUALITY, WHITE_BG_VALUE, FlameTopologyCo
 from p1_training.schemas import MergeManifest, P1PipelinePaths, TakeTimestepRange
 
 UPRIGHT_WORLD_FRAME = "upright_flame"
+UPRIGHT_CANONICAL_WORLD_FRAME = "upright_canonical_flame"
 UPRIGHT_WORLD_FLIP: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
 
@@ -47,6 +48,49 @@ def convert_orbit_c2w_to_upright_world(
         msg = f"Expected 4x4 camera transform matrix, got {mat.shape}"
         raise ValueError(msg)
     return UPRIGHT_WORLD_FLIP @ mat
+
+
+def resolve_orbit_to_upright_canonical_transform(orbit_dir: Path) -> NDArray[np.float64]:
+    """Resolve the exact 4x4 rigid transform from raw COLMAP world to upright canonical FLAME world.
+
+    Stage E canonicalizes ``avatar_360.ply`` and writes ``landmarks_3d_canonical_colmap`` into
+    ``face_rois.json`` (applying both Yaw=0 rotation and neck centering), and Stage F fits
+    ``flame_param/00000.npz`` in that upright canonical frame. When ``face_rois.json`` provides both
+    ``landmarks_3d_colmap`` and ``landmarks_3d_canonical_colmap``, this solves the exact rigid
+    Procrustes transform ``T`` mapping raw COLMAP world to upright canonical FLAME world; otherwise
+    it falls back to ``UPRIGHT_WORLD_FLIP``.
+
+    Args:
+        orbit_dir: Stage A-F orbit dataset directory.
+
+    Returns:
+        4x4 rigid transformation matrix ``T_rawcol_to_upcan``.
+    """
+    roi_path = orbit_dir / "face_rois.json"
+    if roi_path.is_file():
+        doc = json.loads(roi_path.read_text(encoding="utf-8"))
+        if (
+            isinstance(doc, dict)
+            and "landmarks_3d_colmap" in doc
+            and "landmarks_3d_canonical_colmap" in doc
+        ):
+            lm_raw = np.asarray(doc["landmarks_3d_colmap"], dtype=np.float64)
+            lm_can_col = np.asarray(doc["landmarks_3d_canonical_colmap"], dtype=np.float64)
+            if lm_raw.shape == lm_can_col.shape and lm_raw.ndim == 2 and len(lm_raw) >= 3:
+                lm_can_up = lm_can_col * np.array([1.0, -1.0, -1.0], dtype=np.float64)
+                mu_s = lm_raw.mean(axis=0)
+                mu_d = lm_can_up.mean(axis=0)
+                u_mat, _, vt_mat = np.linalg.svd((lm_raw - mu_s).T @ (lm_can_up - mu_d))
+                rot = vt_mat.T @ u_mat.T
+                if float(np.linalg.det(rot)) < 0.0:
+                    vt_mat[-1, :] *= -1.0
+                    rot = vt_mat.T @ u_mat.T
+                trans = mu_d - rot @ mu_s
+                mat = np.eye(4, dtype=np.float64)
+                mat[:3, :3] = rot
+                mat[:3, 3] = trans
+                return mat
+    return UPRIGHT_WORLD_FLIP.copy()
 
 
 def compute_umeyama_similarity(
@@ -191,6 +235,7 @@ def merge_orbit_and_dynamic_takes(
 
     out_dir = paths.merged_dir
     (out_dir / "images").mkdir(parents=True, exist_ok=True)
+    (out_dir / "fg_masks").mkdir(parents=True, exist_ok=True)
     (out_dir / "flame_param").mkdir(parents=True, exist_ok=True)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -268,13 +313,15 @@ def merge_orbit_and_dynamic_takes(
     orbit_doc = json.loads(orbit_tf_path.read_text(encoding="utf-8"))
     orbit_raw_frames: list[dict[str, object]] = list(orbit_doc["frames"])
     orbit_world_frame = str(orbit_doc.get("world_frame", "colmap_legacy"))
+    t_col_to_upcan = resolve_orbit_to_upright_canonical_transform(paths.orbit_dir)
 
     merged_frames: list[dict[str, object]] = []
     for idx, frame in enumerate(orbit_raw_frames):
         rel_img = str(frame["file_path"])
         img_path = paths.orbit_dir / rel_img
         mask_path = _resolve_orbit_mask_path(paths.orbit_dir, frame, rel_img)
-        composited = composite_over_white(Image.open(img_path), mask_path)
+        src_pil = Image.open(img_path)
+        composited = composite_over_white(src_pil, mask_path)
         out_img_name = f"orbit_{idx:04d}.jpg"
         composited.save(out_dir / "images" / out_img_name, quality=JPEG_SAVE_QUALITY)
 
@@ -282,11 +329,24 @@ def merge_orbit_and_dynamic_takes(
         new_frame["file_path"] = f"images/{out_img_name}"
         new_frame["flame_param_path"] = "flame_param/00000.npz"
         new_frame["timestep_index"] = 0
-        if orbit_world_frame != UPRIGHT_WORLD_FRAME:
-            new_frame["transform_matrix"] = convert_orbit_c2w_to_upright_world(
-                np.asarray(frame["transform_matrix"], dtype=np.float64)
-            ).tolist()
-        new_frame.pop("fg_mask_path", None)
+        raw_c2w = np.asarray(frame["transform_matrix"], dtype=np.float64)
+        if orbit_world_frame == UPRIGHT_CANONICAL_WORLD_FRAME:
+            canon_c2w = raw_c2w
+        elif orbit_world_frame == UPRIGHT_WORLD_FRAME:
+            canon_c2w = t_col_to_upcan @ (UPRIGHT_WORLD_FLIP @ raw_c2w)
+        else:
+            canon_c2w = t_col_to_upcan @ raw_c2w
+        new_frame["transform_matrix"] = canon_c2w.tolist()
+
+        out_mask_name = f"orbit_{idx:04d}.png"
+        if mask_path is not None and mask_path.is_file():
+            shutil.copy2(mask_path, out_dir / "fg_masks" / out_mask_name)
+            new_frame["fg_mask_path"] = f"fg_masks/{out_mask_name}"
+        elif src_pil.mode == "RGBA":
+            src_pil.getchannel("A").save(out_dir / "fg_masks" / out_mask_name)
+            new_frame["fg_mask_path"] = f"fg_masks/{out_mask_name}"
+        else:
+            new_frame.pop("fg_mask_path", None)
         merged_frames.append(new_frame)
 
     orbit_frame_count = len(merged_frames)
@@ -361,6 +421,12 @@ def merge_orbit_and_dynamic_takes(
             new_frame["flame_param_path"] = f"flame_param/{timestep_cursor:05d}.npz"
             new_frame["timestep_index"] = timestep_cursor
             new_frame["transform_matrix"] = new_c2w.tolist()
+            if "fg_mask_path" in frame:
+                dyn_mask_src = take_export_dir / str(frame["fg_mask_path"])
+                if dyn_mask_src.is_file():
+                    dyn_mask_name = f"dyn_{timestep_cursor:05d}.png"
+                    shutil.copy2(dyn_mask_src, out_dir / "fg_masks" / dyn_mask_name)
+                    new_frame["fg_mask_path"] = f"fg_masks/{dyn_mask_name}"
             merged_frames.append(new_frame)
             timestep_cursor += 1
 
@@ -375,7 +441,8 @@ def merge_orbit_and_dynamic_takes(
         )
 
     (out_dir / "transforms_train.json").write_text(
-        json.dumps({"frames": merged_frames}), encoding="utf-8"
+        json.dumps({"world_frame": UPRIGHT_CANONICAL_WORLD_FRAME, "frames": merged_frames}),
+        encoding="utf-8",
     )
     (out_dir / "transforms_val.json").write_text(json.dumps({"frames": []}), encoding="utf-8")
     (out_dir / "transforms_test.json").write_text(json.dumps({"frames": []}), encoding="utf-8")

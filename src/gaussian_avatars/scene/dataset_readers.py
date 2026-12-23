@@ -38,6 +38,7 @@ class CameraInfo(NamedTuple):
     bg: np.array = np.array([0, 0, 0])
     timestep: Optional[int] = None
     camera_id: Optional[int] = None
+    mask_path: Optional[str] = None
 
 class SceneInfo(NamedTuple):
     train_cameras: list
@@ -236,12 +237,17 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
 
             timestep = frame["timestep_index"] if 'timestep_index' in frame else None
             camera_id = frame["camera_index"] if 'camera_id' in frame else None
+            mask_path = None
+            if 'fg_mask_path' in frame:
+                cand_mask = os.path.join(path, frame["fg_mask_path"])
+                if os.path.isfile(cand_mask):
+                    mask_path = cand_mask
             
             cam_infos.append(CameraInfo(
                 uid=idx, R=R, T=T, FovY=fovy, FovX=fovx, bg=bg, image=image, 
                 image_path=image_path, image_name=image_name, 
                 width=width, height=height, 
-                timestep=timestep, camera_id=camera_id))
+                timestep=timestep, camera_id=camera_id, mask_path=mask_path))
     return cam_infos
 
 def readNerfSyntheticInfo(path, white_background, eval, extension=".png"):

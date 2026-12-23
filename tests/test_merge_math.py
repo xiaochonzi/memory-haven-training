@@ -12,6 +12,7 @@ from p1_training.merge import (
     composite_over_white,
     compute_umeyama_similarity,
     convert_orbit_c2w_to_upright_world,
+    resolve_orbit_to_upright_canonical_transform,
     transform_flame_pose_to_orbit,
 )
 
@@ -107,3 +108,43 @@ def test_convert_orbit_c2w_to_upright_world_restores_upright_projection() -> Non
     p_cam = w2c[:3, :3] @ np.array([0.0, 0.1, 0.0]) + w2c[:3, 3]
     assert p_cam[2] > 0.0
     assert p_cam[1] < 0.0  # upright +Y point lands above image center
+
+
+def test_resolve_orbit_to_upright_canonical_transform_recovers_yaw_and_translation(
+    tmp_path: Path,
+) -> None:
+    """Procrustes solver on face_rois.json must recover Stage-E yaw canonicalization + YZ flip."""
+    import json
+
+    rng = np.random.default_rng(19)
+    lm_raw_col = rng.normal(scale=0.06, size=(58, 3)).astype(np.float64)
+    yaw_rad = np.radians(-34.9)
+    rot_yaw = Rotation.from_euler("y", yaw_rad).as_matrix()
+    flip_yz3 = np.diag([1.0, -1.0, -1.0])
+    gt_rot = rot_yaw @ flip_yz3
+    gt_trans = np.array([-0.0034, 0.0, -0.0118], dtype=np.float64)
+
+    lm_can_up = lm_raw_col @ gt_rot.T + gt_trans
+    lm_can_col = lm_can_up * np.array([1.0, -1.0, -1.0])
+    (tmp_path / "face_rois.json").write_text(
+        json.dumps(
+            {
+                "landmarks_3d_colmap": lm_raw_col.tolist(),
+                "landmarks_3d_canonical_colmap": lm_can_col.tolist(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mat = resolve_orbit_to_upright_canonical_transform(tmp_path)
+    np.testing.assert_allclose(mat[:3, :3], gt_rot, atol=1e-10)
+    np.testing.assert_allclose(mat[:3, 3], gt_trans, atol=1e-10)
+
+    # Fallback when face_rois.json is absent
+    empty_dir = tmp_path / "no_roi"
+    empty_dir.mkdir()
+    np.testing.assert_allclose(
+        resolve_orbit_to_upright_canonical_transform(empty_dir),
+        np.diag([1.0, -1.0, -1.0, 1.0]),
+        atol=1e-12,
+    )

@@ -17,7 +17,7 @@ from utils.graphics_utils import getWorld2View2, getProjectionMatrix
 class Camera(nn.Module):
     def __init__(self, colmap_id, R, T, FoVx, FoVy, bg, image_width, image, image_height, image_path,
                  image_name, uid, trans=np.array([0.0, 0.0, 0.0]), scale=1.0, 
-                 timestep=None, data_device = "cuda"
+                 timestep=None, data_device = "cuda", mask_path=None
                  ):
         super(Camera, self).__init__()
 
@@ -34,6 +34,8 @@ class Camera(nn.Module):
         self.image_path = image_path
         self.image_name = image_name
         self.timestep = timestep
+        self.mask_path = mask_path
+        self.gt_alpha_mask = None
 
         self.zfar = 100.0
         self.znear = 0.01

@@ -60,6 +60,11 @@ class CameraDataset(torch.utils.data.Dataset):
                 image *= gt_alpha_mask
             
             camera.original_image = image.clamp(0.0, 1.0)
+            if getattr(camera, "mask_path", None) is not None and os.path.isfile(camera.mask_path):
+                mask_pil = Image.open(camera.mask_path).convert("L")
+                camera.gt_alpha_mask = PILtoTorch(
+                    mask_pil, (camera.image_width, camera.image_height)
+                )[:1, ...].clamp(0.0, 1.0)
             return camera
         elif isinstance(idx, slice):
             return CameraDataset(self.cameras[idx])

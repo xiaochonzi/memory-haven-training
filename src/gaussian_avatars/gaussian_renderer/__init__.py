@@ -93,10 +93,12 @@ def render(viewpoint_camera, pc : Union[GaussianModel, FlameGaussianModel], pipe
         rotations = rotations,
         cov3D_precomp = cov3D_precomp)
     rendered_image, radii = _r_out[0], _r_out[1]
+    rendered_alpha = _r_out[3] if isinstance(_r_out, tuple) and len(_r_out) >= 4 else None
 
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
     # They will be excluded from value updates used in the splitting criteria.
     return {"render": rendered_image,
+            "alpha": rendered_alpha,
             "viewspace_points": screenspace_points,
             "visibility_filter" : radii > 0,
             "radii": radii}
