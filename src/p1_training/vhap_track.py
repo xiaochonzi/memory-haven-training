@@ -41,6 +41,9 @@ def extract_video_frames(video_path: Path, images_dir: Path, fps: int) -> int:
         msg = f"Input video not found: {video_path}"
         raise FileNotFoundError(msg)
     images_dir.mkdir(parents=True, exist_ok=True)
+    existing = list(images_dir.glob("*.jpg"))
+    if existing:
+        return len(existing)
     subprocess.run(
         [
             "ffmpeg",
@@ -90,6 +93,11 @@ def run_vhap_tracking(
 
     out_dir = paths.vhap_out_dir / take_name
     out_dir.mkdir(parents=True, exist_ok=True)
+    completed_runs = sorted(
+        p for p in out_dir.iterdir() if p.is_dir() and list(p.glob("tracked_flame_params*.npz"))
+    )
+    if completed_runs:
+        return completed_runs[-1]
 
     cmd = [
         sys.executable,

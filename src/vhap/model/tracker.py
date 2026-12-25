@@ -534,8 +534,14 @@ class FlameTracker:
                         log_dict["reg_tex_tv"] = w_reg_tex_tv * tv.mean()
                     
                     if self.cfg.w.reg_tex_res_clusters is not None:
-                        mask_sclerae = self.flame_uvmask.get_uvmask_by_region(self.cfg.w.reg_tex_res_for)[None, :, :]
-                        reg_tex_res_clusters = self.tex_extra ** 2 * mask_sclerae
+                        mask_sclerae = self.flame_uvmask.get_uvmask_by_region(
+                            self.cfg.w.reg_tex_res_for
+                        )[None, None, :, :].float()
+                        if mask_sclerae.shape[-2:] != self.tex_extra.shape[-2:]:
+                            mask_sclerae = F.interpolate(
+                                mask_sclerae, size=self.tex_extra.shape[-2:], mode="nearest"
+                            )
+                        reg_tex_res_clusters = (self.tex_extra ** 2) * mask_sclerae.squeeze(0)
                         log_dict["reg_tex_res_clusters"] = self.cfg.w.reg_tex_res_clusters * reg_tex_res_clusters.mean()
 
         # lighting parameters regularization

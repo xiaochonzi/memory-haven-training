@@ -41,6 +41,9 @@ def generate_alpha_maps(
 
     out_dir = images_dir.parent / "alpha_maps"
     out_dir.mkdir(parents=True, exist_ok=True)
+    existing_alphas = list(out_dir.glob("*.jpg"))
+    if len(existing_alphas) == len(files):
+        return len(existing_alphas)
 
     model = torch.hub.load(
         "PeterL1n/RobustVideoMatting",
