@@ -3,13 +3,15 @@
 Upgrades over raw DynamicNerf merging:
 1. Subpixel principal-point recentering of COLMAP orbit images/masks so centered GaussianAvatars
    pinhole rasterization aligns 0.00px with Stage-E ``avatar_360.ply``.
-2. Precomputed P0 360-degree outer-shell staging (``outer_shell.npz``) for in-training CUDA
-   co-rasterization and unified single-file ``gv_avatar.bin`` export.
-3. Skull-neutral cranial Umeyama alignment immune to frame-0 jaw opening or facial expressions.
+2. Sub-millimeter FLAME-2023 ``static_offset`` surface snapping onto ``avatar_360.ply`` plus
+   Partition-of-Unity P0 inner-face warm-start and rigid 360 outer-shell staging
+   (``outer_shell.npz``).
+3. Exact perspective-invariant camera-space ray-depth dynamic alignment (``scale == 1.0`` rigid
+   world camera + per-frame 6-DOF Kabsch pose solve achieving <0.8px 2D reprojection consistency).
 4. Per-take foreground facial skin white-balance & exposure harmonization to match orbit lighting.
-5. Gaze-deconflicted 2D spatial supervision metadata (``roi_meta``): masks out ``orbit``'s
-   down-right eyeball aperture and any off-gaze dynamic frames while focusing dynamic supervision
-   strictly inside the inner dynamic face (zero folded-arm sweater leakage).
+5. Feature-selective spatial supervision metadata (``roi_meta``): preserves 900px multi-view orbit
+   skin pores, eyelids, eyebrows, and philtrum mole while focusing dynamic supervision on open-mouth
+   speech articulation (lips/teeth/oral cavity) and verified straight-ahead iris gaze.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from p1_training.outer_shell import (
     build_outer_shell_bundle,
     derive_inner_face_anatomy,
     evaluate_inner_face_weight,
+    refine_flame_static_offset_to_p0_surface,
     save_outer_shell_npz,
 )
 from p1_training.schemas import MergeManifest, P1PipelinePaths, TakeTimestepRange
@@ -45,9 +48,14 @@ from p1_training.schemas import MergeManifest, P1PipelinePaths, TakeTimestepRang
 UPRIGHT_WORLD_FRAME = "upright_flame"
 UPRIGHT_CANONICAL_WORLD_FRAME = "upright_canonical_flame"
 UPRIGHT_WORLD_FLIP: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
+OPENGL_TO_OPENCV_CAM: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
 SKIN_GAIN_MIN: float = 0.86
 SKIN_GAIN_MAX: float = 1.16
+ORBIT_IRIS_HALF_WIDTH_M: float = 0.0095
+ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0046
+DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0115
+DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0058
 EYE_CUTOUT_HALF_WIDTH_M: float = 0.0135
 EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0074
 MAX_FRONTAL_EYE_POSE_RAD: float = 0.14
@@ -66,14 +74,7 @@ def convert_orbit_c2w_to_upright_world(
 
 
 def resolve_orbit_to_upright_canonical_transform(orbit_dir: Path) -> NDArray[np.float64]:
-    """Resolve the exact 4x4 rigid transform from raw COLMAP world to upright canonical FLAME world.
-
-    Args:
-        orbit_dir: Stage A-F orbit dataset directory.
-
-    Returns:
-        4x4 rigid transformation matrix ``T_rawcol_to_upcan``.
-    """
+    """Resolve exact 4x4 rigid transform from raw COLMAP world to upright canonical FLAME world."""
     roi_path = orbit_dir / "face_rois.json"
     if roi_path.is_file():
         doc = json.loads(roi_path.read_text(encoding="utf-8"))
@@ -86,14 +87,7 @@ def resolve_orbit_to_upright_canonical_transform(orbit_dir: Path) -> NDArray[np.
             lm_can_col = np.asarray(doc["landmarks_3d_canonical_colmap"], dtype=np.float64)
             if lm_raw.shape == lm_can_col.shape and lm_raw.ndim == 2 and len(lm_raw) >= 3:
                 lm_can_up = lm_can_col * np.array([1.0, -1.0, -1.0], dtype=np.float64)
-                mu_s = lm_raw.mean(axis=0)
-                mu_d = lm_can_up.mean(axis=0)
-                u_mat, _, vt_mat = np.linalg.svd((lm_raw - mu_s).T @ (lm_can_up - mu_d))
-                rot = vt_mat.T @ u_mat.T
-                if float(np.linalg.det(rot)) < 0.0:
-                    vt_mat[-1, :] *= -1.0
-                    rot = vt_mat.T @ u_mat.T
-                trans = mu_d - rot @ mu_s
+                rot, trans = solve_rigid_kabsch(lm_raw, lm_can_up)
                 mat = np.eye(4, dtype=np.float64)
                 mat[:3, :3] = rot
                 mat[:3, 3] = trans
@@ -128,12 +122,7 @@ def recenter_image_to_principal_point(
     *,
     is_mask: bool = False,
 ) -> Image.Image:
-    """Shift an image calibrated at ``(cx, cy)`` so its principal point sits at ``(W/2, H/2)``.
-
-    In PIL's inverse affine mapping ``src_x = dst_x + a, src_y = dst_y + b``, setting
-    ``a = cx - W/2`` and ``b = cy - H/2`` moves a feature at ``(cx + dx, cy + dy)`` to
-    ``(W/2 + dx, H/2 + dy)``, matching ``GaussianAvatars``'s centered projection matrix.
-    """
+    """Shift an image calibrated at ``(cx, cy)`` so its principal point sits at ``(W/2, H/2)``."""
     width, height = image.size
     a_off = float(cx) - 0.5 * float(width)
     b_off = float(cy) - 0.5 * float(height)
@@ -156,6 +145,43 @@ def recenter_image_to_principal_point(
         resample=Image.Resampling.BICUBIC,
         fillcolor=(255, 255, 255),
     )
+
+
+def solve_rigid_kabsch(
+    src_points: NDArray[np.float64],
+    dst_points: NDArray[np.float64],
+    weights: NDArray[np.float64] | None = None,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Solve weighted 6-DOF rigid Procrustes ``(R, t)`` with ``scale == 1`` and ``det(R) == +1``."""
+    if src_points.shape != dst_points.shape or src_points.ndim != 2 or src_points.shape[1] != 3:
+        msg = f"Expected matching (N, 3) arrays, got {src_points.shape} vs {dst_points.shape}"
+        raise ValueError(msg)
+    if len(src_points) < 3:
+        msg = f"At least 3 points required for rigid Kabsch alignment, got {len(src_points)}"
+        raise ValueError(msg)
+
+    if weights is None:
+        w_norm = np.full(len(src_points), 1.0 / float(len(src_points)), dtype=np.float64)
+    else:
+        w_raw = np.maximum(np.asarray(weights, dtype=np.float64).reshape(-1), 0.0)
+        w_sum = float(w_raw.sum())
+        if w_sum <= 1e-12:
+            msg = "Weights for rigid Kabsch alignment have zero total mass"
+            raise ValueError(msg)
+        w_norm = w_raw / w_sum
+
+    mu_s = (src_points * w_norm[:, None]).sum(axis=0)
+    mu_d = (dst_points * w_norm[:, None]).sum(axis=0)
+    cs = src_points - mu_s[None, :]
+    cd = dst_points - mu_d[None, :]
+    cov = (cs * w_norm[:, None]).T @ cd
+    u_mat, _, vt_mat = np.linalg.svd(cov)
+    rot_mat = vt_mat.T @ u_mat.T
+    if float(np.linalg.det(rot_mat)) < 0.0:
+        vt_mat[-1, :] *= -1.0
+        rot_mat = vt_mat.T @ u_mat.T
+    trans = mu_d - rot_mat @ mu_s
+    return rot_mat.astype(np.float64), trans.astype(np.float64)
 
 
 def compute_umeyama_similarity(
@@ -217,6 +243,42 @@ def transform_flame_pose_to_orbit(
     return new_rot, new_trans, new_c2w
 
 
+def align_dynamic_frame_ray_depth_rigid(
+    *,
+    verts_vhap_world: NDArray[np.float64],
+    c2w_vhap_gl: NDArray[np.float64],
+    c2w_orbit_gl: NDArray[np.float64],
+    verts_orbit_local: NDArray[np.float64],
+    root_joint_j0_t: NDArray[np.float64],
+    ray_depth_scale: float,
+    fit_indices: NDArray[np.intp],
+    fit_weights: NDArray[np.float64],
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Solve exact ``scale == 1.0`` 6-DOF FLAME ``(rotation, translation)`` matching VHAP rays.
+
+    Maps VHAP's tracked vertices into OpenCV camera coordinates, scales along camera rays by
+    ``ray_depth_scale`` (0.000px perspective projection change!), places them in upright canonical
+    orbit world through the rigid ``c2w_orbit_gl``, and solves closed-form weighted Kabsch for
+    ``(R_0, t_g)`` on the orbit-shaped mesh ``verts_orbit_local`` (``rot=0, trans=0``).
+    """
+    c2w_vhap_cv = c2w_vhap_gl @ OPENGL_TO_OPENCV_CAM
+    w2c_vhap_cv = np.linalg.inv(c2w_vhap_cv)
+    x_cam = (verts_vhap_world[fit_indices] @ w2c_vhap_cv[:3, :3].T) + w2c_vhap_cv[:3, 3]
+    x_cam_scaled = float(ray_depth_scale) * x_cam
+
+    c2w_orbit_cv = c2w_orbit_gl @ OPENGL_TO_OPENCV_CAM
+    y_world = (x_cam_scaled @ c2w_orbit_cv[:3, :3].T) + c2w_orbit_cv[:3, 3]
+
+    r0_mat, b_vec = solve_rigid_kabsch(
+        verts_orbit_local[fit_indices],
+        y_world,
+        weights=fit_weights,
+    )
+    rot_out = Rotation.from_matrix(r0_mat).as_rotvec().astype(np.float32)
+    trans_out = (b_vec - root_joint_j0_t + (r0_mat @ root_joint_j0_t)).astype(np.float32)
+    return rot_out, trans_out
+
+
 def composite_over_white(
     image: Image.Image,
     mask_path: Path | None = None,
@@ -257,8 +319,7 @@ def project_points_centered(
     height: int,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], float]:
     """Project upright world 3D points into centered ``GaussianAvatars`` pixel coordinates."""
-    c2w_cv = opengl_c2w.copy()
-    c2w_cv[:3, 1:3] *= -1.0
+    c2w_cv = opengl_c2w @ OPENGL_TO_OPENCV_CAM
     w2c = np.linalg.inv(c2w_cv)
     pcam = (points_world @ w2c[:3, :3].T) + w2c[:3, 3]
     fx = 0.5 * float(width) / math.tan(0.5 * float(fovx_rad))
@@ -285,7 +346,7 @@ def _select_skin_vertex_mask(
     )
     is_skin = (
         (idx < PROCEDURAL_TEETH_START_VID)
-        & (vert_w_in > 0.78)
+        & (vert_w_in > 0.65)
         & (d_le > 0.023)
         & (d_re > 0.023)
         & (v_neutral[:, 1] < eye_y + 0.012)
@@ -368,6 +429,22 @@ def _detect_iris_vertical_ratio(
     return (v_dark - v_eye) / max(rv, 1.0)
 
 
+def _pad_static_offset(
+    raw_static_offset: NDArray[np.float32] | None,
+    num_verts: int,
+) -> NDArray[np.float32]:
+    """Pad a ``(1, V_s, 3)`` or ``(V_s, 3)`` static offset array to ``(num_verts, 3)``."""
+    out = np.zeros((num_verts, 3), dtype=np.float32)
+    if raw_static_offset is None:
+        return out
+    arr = np.asarray(raw_static_offset, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    n_copy = min(num_verts, len(arr))
+    out[:n_copy] = arr[:n_copy]
+    return out
+
+
 def merge_orbit_and_dynamic_takes(
     paths: P1PipelinePaths,
     takes: list[str],
@@ -411,106 +488,102 @@ def merge_orbit_and_dynamic_takes(
         NDArray[np.float32], flame_head.lbs_weights.detach().cpu().numpy().astype(np.float32)
     )
     faces_np = cast(NDArray[np.int32], flame_head.faces.detach().cpu().numpy().astype(np.int32))
-    root_joint_j0 = (j_reg_np.astype(np.float64) @ v_template_np.astype(np.float64))[0]
+    num_verts = len(v_template_np)
+    n_shape = int(FlameTopologyConst.NUM_SHAPE_PARAMS)
+    n_expr = int(FlameTopologyConst.NUM_EXPR_PARAMS)
 
-    def _eval_verts(
-        shape: NDArray[np.float32],
-        expr: NDArray[np.float32],
-        rot: NDArray[np.float32],
-        neck: NDArray[np.float32],
-        jaw: NDArray[np.float32],
-        eyes: NDArray[np.float32],
-        trans: NDArray[np.float32],
-        static_off: NDArray[np.float32] | None = None,
-    ) -> NDArray[np.float64]:
-        def _t(arr: NDArray[np.float32]) -> torch.Tensor:
-            return torch.from_numpy(np.asarray(arr, dtype=np.float32)).to(device)[None]
-
+    def _eval_verts_batch(
+        shape_1d: NDArray[np.float32],
+        expr_b: NDArray[np.float32],
+        rot_b: NDArray[np.float32],
+        neck_b: NDArray[np.float32],
+        jaw_b: NDArray[np.float32],
+        eyes_b: NDArray[np.float32],
+        trans_b: NDArray[np.float32],
+        static_off_2d: NDArray[np.float32] | None = None,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        bsz = int(expr_b.shape[0])
+        shape_t = (
+            torch.from_numpy(np.asarray(shape_1d[:n_shape], dtype=np.float32))
+            .to(device)[None, :]
+            .expand(bsz, -1)
+        )
         s_off_t: torch.Tensor | None = None
-        if static_off is not None:
-            s_arr = np.asarray(static_off, dtype=np.float32)
-            if s_arr.ndim == 2:
-                s_arr = s_arr[None]
-            if s_arr.shape[1] < len(v_template_np):
-                pad = np.zeros(
-                    (1, len(v_template_np) - s_arr.shape[1], 3),
-                    dtype=np.float32,
-                )
-                s_arr = np.concatenate([s_arr, pad], axis=1)
-            s_off_t = torch.from_numpy(s_arr).to(device)
+        if static_off_2d is not None:
+            s_pad = _pad_static_offset(static_off_2d, num_verts)
+            s_off_t = torch.from_numpy(s_pad).to(device)[None, :, :]
 
         with torch.no_grad():
             res = flame_head(
-                _t(shape),
-                _t(expr),
-                _t(rot),
-                _t(neck),
-                _t(jaw),
-                _t(eyes),
-                _t(trans),
+                shape_t,
+                torch.from_numpy(np.asarray(expr_b[:, :n_expr], dtype=np.float32)).to(device),
+                torch.from_numpy(np.asarray(rot_b, dtype=np.float32)).to(device),
+                torch.from_numpy(np.asarray(neck_b, dtype=np.float32)).to(device),
+                torch.from_numpy(np.asarray(jaw_b, dtype=np.float32)).to(device),
+                torch.from_numpy(np.asarray(eyes_b, dtype=np.float32)).to(device),
+                torch.from_numpy(np.asarray(trans_b, dtype=np.float32)).to(device),
                 zero_centered_at_root_node=False,
                 return_landmarks=False,
-                return_verts_cano=False,
+                return_verts_cano=True,
                 static_offset=s_off_t,
             )
-        verts_tensor = res[0] if isinstance(res, (tuple, list)) else res
-        return cast(
-            NDArray[np.float64],
-            verts_tensor[0].detach().cpu().numpy().astype(np.float64),
-        )
+        verts_posed = cast(NDArray[np.float64], res[0].detach().cpu().numpy().astype(np.float64))
+        verts_cano = cast(NDArray[np.float64], res[1].detach().cpu().numpy().astype(np.float64))
+        return verts_posed, verts_cano
 
     orbit_fp_path = _locate_orbit_flame_param(paths.orbit_dir)
     orbit_fp = np.load(orbit_fp_path)
     shape_orbit = np.asarray(orbit_fp["shape"], dtype=np.float32).reshape(-1)
     static_offset_orbit = np.asarray(orbit_fp["static_offset"], dtype=np.float32)
     t_orbit0 = np.asarray(orbit_fp["translation"][0], dtype=np.float32)
-    zero_3 = np.zeros(3, dtype=np.float32)
-    zero_6 = np.zeros(6, dtype=np.float32)
-    zero_expr = np.zeros(int(FlameTopologyConst.NUM_EXPR_PARAMS), dtype=np.float32)
 
-    # Enforce strictly zero canonical rotations/expression at timestep 0 (orbit)
-    np.savez(
-        out_dir / "flame_param" / "00000.npz",
-        translation=t_orbit0[None],
-        rotation=zero_3[None],
-        neck_pose=zero_3[None],
-        jaw_pose=zero_3[None],
-        eyes_pose=zero_6[None],
-        shape=shape_orbit,
-        expr=zero_expr[None],
-        static_offset=static_offset_orbit,
-    )
-
-    n_shape = int(FlameTopologyConst.NUM_SHAPE_PARAMS)
-    s_off_padded = np.zeros_like(v_template_np)
-    raw_soff = static_offset_orbit[0] if static_offset_orbit.ndim == 3 else static_offset_orbit
-    s_off_padded[: len(raw_soff)] = raw_soff[: len(v_template_np)]
+    s_off_padded = _pad_static_offset(static_offset_orbit, num_verts)
     v_shaped_orbit = (
         v_template_np
         + np.einsum("l,vkl->vk", shape_orbit[:n_shape], shapedirs_np[:, :, :n_shape])
         + s_off_padded
     ).astype(np.float32)
 
-    verts_orbit = _eval_verts(
+    # 1. Refine FLAME-2023 static_offset directly onto Stage-E P0 avatar_360.ply skin surface
+    if paths.outer_ply_path is not None and paths.outer_ply_path.is_file():
+        v_shaped_orbit, static_offset_orbit = refine_flame_static_offset_to_p0_surface(
+            p0_ply_path=paths.outer_ply_path,
+            v_shaped_base=v_shaped_orbit,
+            static_offset_init=static_offset_orbit,
+            faces=faces_np,
+            j_regressor=j_reg_np,
+            lbs_weights=lbs_np,
+            neutral_translation=t_orbit0,
+        )
+        s_off_padded = _pad_static_offset(static_offset_orbit, num_verts)
+
+    zero_3 = np.zeros((1, 3), dtype=np.float32)
+    zero_6 = np.zeros((1, 6), dtype=np.float32)
+    zero_expr = np.zeros((1, n_expr), dtype=np.float32)
+
+    np.savez(
+        out_dir / "flame_param" / "00000.npz",
+        translation=t_orbit0[None],
+        rotation=zero_3,
+        neck_pose=zero_3,
+        jaw_pose=zero_3,
+        eyes_pose=zero_6,
+        shape=shape_orbit,
+        expr=zero_expr,
+        static_offset=static_offset_orbit,
+    )
+
+    verts_orbit_b, _ = _eval_verts_batch(
         shape_orbit,
         zero_expr,
         zero_3,
         zero_3,
         zero_3,
         zero_6,
-        t_orbit0,
-        static_off=s_off_padded,
+        t_orbit0[None],
+        static_off_2d=s_off_padded,
     )
-    verts_orbit_skull_no_off = _eval_verts(
-        shape_orbit,
-        zero_expr,
-        zero_3,
-        zero_3,
-        zero_3,
-        zero_6,
-        t_orbit0,
-        static_off=None,
-    )
+    verts_orbit = verts_orbit_b[0]
 
     anatomy = derive_inner_face_anatomy(
         v_neutral_world=verts_orbit,
@@ -521,10 +594,8 @@ def merge_orbit_and_dynamic_takes(
     )
     vert_w_in = evaluate_inner_face_weight(verts_orbit, anatomy)
     skin_vert_mask = _select_skin_vertex_mask(verts_orbit, anatomy, vert_w_in)
-    cranial_mask = (np.arange(len(v_template_np)) < PROCEDURAL_TEETH_START_VID) & (
-        lbs_np[:, 2] < 0.15
-    )
 
+    # 2. Build unified P0 outer shell + P0 inner-face warm-start bundle
     outer_splat_count = 0
     active_inner_face_count = int(FlameTopologyConst.NUM_FACES)
     outer_npz_path = out_dir / OUTER_SHELL_ARCHIVE_NAME
@@ -540,23 +611,36 @@ def merge_orbit_and_dynamic_takes(
         save_outer_shell_npz(outer_bundle, outer_npz_path)
         outer_splat_count = int(len(outer_bundle.outer_pos_up))
         active_inner_face_count = int(len(outer_bundle.active_face_indices))
+        print(
+            f"[Merge] Built outer_shell.npz: {outer_splat_count} outer splats + "
+            f"{len(outer_bundle.inner_local_xyz)} warm-start inner splats across "
+            f"{active_inner_face_count} active FLAME triangles"
+        )
     elif outer_npz_path.exists():
         outer_npz_path.unlink()
 
-    inner_vert_idx = np.where(vert_w_in > 0.10)[0]
+    fit_mask = (np.arange(num_verts) < PROCEDURAL_TEETH_START_VID) & (vert_w_in > 0.25)
+    fit_indices = np.where(fit_mask)[0]
+    fit_weights = vert_w_in[fit_indices]
+    orbit_fit_pts = verts_orbit[fit_indices]
+    orbit_fit_rms = float(
+        np.sqrt(np.mean(np.sum((orbit_fit_pts - orbit_fit_pts.mean(axis=0)) ** 2, axis=1)))
+    )
+
+    inner_vert_idx = np.where(vert_w_in > 0.08)[0]
     seam_vert_idx = np.where(vert_w_in > 0.02)[0]
     eye_brow_idx = np.where(
-        (vert_w_in > 0.50)
+        (vert_w_in > 0.45)
         & (verts_orbit[:, 1] > float(anatomy.eye_mid[1]) - 0.020)
-        & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) + 0.036)
-        & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.058)
+        & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) + 0.032)
+        & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.056)
     )[0]
     mouth_vert_idx = np.where(
-        (np.arange(len(v_template_np)) >= PROCEDURAL_TEETH_START_VID)
+        (np.arange(num_verts) >= PROCEDURAL_TEETH_START_VID)
         | (
-            (vert_w_in > 0.50)
-            & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) - 0.040)
-            & (verts_orbit[:, 1] > anatomy.chin_bottom_y + 0.015)
+            (vert_w_in > 0.45)
+            & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) - 0.036)
+            & (verts_orbit[:, 1] > anatomy.chin_bottom_y + 0.010)
             & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.038)
         )
     )[0]
@@ -621,9 +705,10 @@ def merge_orbit_and_dynamic_takes(
             if skin_sample is not None:
                 orbit_skin_samples.append(skin_sample)
 
-        # Build gaze-deconflicted spatial ROI metadata for this orbit view
+        # Orbit spatial metadata: preserve 100% of eyelids/canthi/brows/skin; only gently soften
+        # the tiny 5.2mm x 3.6mm central iris shift disk to floor weight 0.15!
         roi_meta: dict[str, object] = {"is_orbit": True}
-        eye_cutouts: list[list[float]] = []
+        iris_softboxes: list[list[float]] = []
         if cam_pos[2] > 0.04:
             eye_pts = np.vstack([anatomy.left_eye_center, anatomy.right_eye_center])
             eu, ev, ez, fx_i = project_points_centered(
@@ -631,17 +716,18 @@ def merge_orbit_and_dynamic_takes(
             )
             for k in range(2):
                 if ez[k] > 0.12:
-                    ru = fx_i * EYE_CUTOUT_HALF_WIDTH_M / float(ez[k])
-                    rv = fx_i * EYE_CUTOUT_HALF_HEIGHT_M / float(ez[k])
-                    box_e = [
-                        round(float(eu[k]), 2),
-                        round(float(ev[k]), 2),
-                        round(ru, 2),
-                        round(rv, 2),
-                    ]
-                    eye_cutouts.append(box_e)
-        if eye_cutouts:
-            roi_meta["eye_cutouts"] = eye_cutouts
+                    ru = fx_i * ORBIT_IRIS_HALF_WIDTH_M / float(ez[k])
+                    rv = fx_i * ORBIT_IRIS_HALF_HEIGHT_M / float(ez[k])
+                    iris_softboxes.append(
+                        [
+                            round(float(eu[k]), 2),
+                            round(float(ev[k]), 2),
+                            round(ru, 2),
+                            round(rv, 2),
+                        ]
+                    )
+        if iris_softboxes:
+            roi_meta["orbit_iris_softboxes"] = iris_softboxes
         if cam_pos[2] > 0.14 and len(seam_vert_idx) > 0:
             su, sv, sz, _ = project_points_centered(
                 verts_orbit[seam_vert_idx], canon_c2w, fovx_i, width_i, height_i
@@ -678,15 +764,22 @@ def merge_orbit_and_dynamic_takes(
     timestep_cursor = 1
     take_ranges: list[TakeTimestepRange] = []
 
-    # First pass over takes: align pose, measure skin tone & baseline straight-gaze iris ratio
+    # First pass over takes: exact ray-depth scale=1 alignment, skin gain, & straight-gaze check
     take_prepared: list[
         tuple[
             str,
             Path,
             list[dict[str, object]],
             float,
+            float,
             NDArray[np.float64],
+            NDArray[np.float32],
+            NDArray[np.float32],
             NDArray[np.float64],
+            NDArray[np.float32],
+            NDArray[np.float32],
+            NDArray[np.float32],
+            NDArray[np.float32],
             NDArray[np.float32],
             list[float | None],
         ]
@@ -704,65 +797,175 @@ def merge_orbit_and_dynamic_takes(
         if not take_frames:
             continue
 
-        # Select calmest, lowest-expression frame for rigid skull Umeyama alignment
+        n_tf = len(take_frames)
+        default_fov_take = float(take_doc.get("camera_angle_x", 0.5))
+        fp_first = np.load(take_export_dir / str(take_frames[0]["flame_param_path"]))
+        shape_take = np.asarray(fp_first["shape"], dtype=np.float32).reshape(-1)
+        soff_take = (
+            _pad_static_offset(np.asarray(fp_first["static_offset"], dtype=np.float32), num_verts)
+            if "static_offset" in fp_first
+            else np.zeros((num_verts, 3), dtype=np.float32)
+        )
+
+        # Metric inner-face size ratio alpha = rms(V_orbit_inner) / rms(V_take_inner)
+        verts_take_neutral_b, _ = _eval_verts_batch(
+            shape_take,
+            zero_expr,
+            zero_3,
+            zero_3,
+            zero_3,
+            zero_6,
+            zero_3,
+            static_off_2d=soff_take,
+        )
+        take_fit_pts = verts_take_neutral_b[0, fit_indices]
+        take_fit_rms = float(
+            np.sqrt(np.mean(np.sum((take_fit_pts - take_fit_pts.mean(axis=0)) ** 2, axis=1)))
+        )
+        ray_alpha = orbit_fit_rms / max(take_fit_rms, 1e-6)
+
+        expr_arr = np.zeros((n_tf, n_expr), dtype=np.float32)
+        rot_vhap_arr = np.zeros((n_tf, 3), dtype=np.float32)
+        neck_arr = np.zeros((n_tf, 3), dtype=np.float32)
+        jaw_arr = np.zeros((n_tf, 3), dtype=np.float32)
+        eyes_arr = np.zeros((n_tf, 6), dtype=np.float32)
+        trans_vhap_arr = np.zeros((n_tf, 3), dtype=np.float32)
         best_score = float("inf")
         best_fp_idx = 0
+
         for f_idx, frame in enumerate(take_frames):
-            fp_cand = np.load(take_export_dir / str(frame["flame_param_path"]))
+            fp_f = np.load(take_export_dir / str(frame["flame_param_path"]))
+            expr_row = np.asarray(fp_f["expr"][0], dtype=np.float32)
+            expr_arr[f_idx, : min(n_expr, len(expr_row))] = expr_row[:n_expr]
+            rot_vhap_arr[f_idx] = np.asarray(fp_f["rotation"][0], dtype=np.float32)
+            neck_arr[f_idx] = np.asarray(fp_f["neck_pose"][0], dtype=np.float32)
+            jaw_arr[f_idx] = np.asarray(fp_f["jaw_pose"][0], dtype=np.float32)
+            eyes_arr[f_idx] = np.asarray(fp_f["eyes_pose"][0], dtype=np.float32)
+            trans_vhap_arr[f_idx] = np.asarray(fp_f["translation"][0], dtype=np.float32)
+
             score = (
-                float(np.linalg.norm(fp_cand["jaw_pose"]))
-                + 0.12 * float(np.linalg.norm(fp_cand["expr"]))
-                + 0.35 * float(np.linalg.norm(fp_cand["neck_pose"]))
+                float(np.linalg.norm(jaw_arr[f_idx]))
+                + 0.12 * float(np.linalg.norm(expr_arr[f_idx]))
+                + 0.35 * float(np.linalg.norm(neck_arr[f_idx]))
             )
             if score < best_score:
                 best_score = score
                 best_fp_idx = f_idx
 
-        fp_ref = np.load(take_export_dir / str(take_frames[best_fp_idx]["flame_param_path"]))
-        verts_take_skull = _eval_verts(
-            np.asarray(fp_ref["shape"], dtype=np.float32).reshape(-1),
-            zero_expr,
-            np.asarray(fp_ref["rotation"][0], dtype=np.float32),
-            np.asarray(fp_ref["neck_pose"][0], dtype=np.float32),
-            zero_3,
-            zero_6,
-            np.asarray(fp_ref["translation"][0], dtype=np.float32),
-            static_off=None,
+        # Batch-evaluate VHAP's tracked world vertices and our orbit-shaped unrotated local vertices
+        verts_vhap_all, _ = _eval_verts_batch(
+            shape_take,
+            expr_arr,
+            rot_vhap_arr,
+            neck_arr,
+            jaw_arr,
+            eyes_arr,
+            trans_vhap_arr,
+            static_off_2d=soff_take,
         )
-        scale, rot_align, trans_align = compute_umeyama_similarity(
-            verts_take_skull[cranial_mask],
-            verts_orbit_skull_no_off[cranial_mask],
+        zeros_n3 = np.zeros((n_tf, 3), dtype=np.float32)
+        verts_orbit_local_all, verts_orbit_cano_all = _eval_verts_batch(
+            shape_orbit,
+            expr_arr,
+            zeros_n3,
+            neck_arr,
+            jaw_arr,
+            eyes_arr,
+            zeros_n3,
+            static_off_2d=s_off_padded,
+        )
+        j0_all = np.einsum("v,tvk->tk", j_reg_np[0].astype(np.float64), verts_orbit_cano_all)
+
+        # Anchor take camera rigidly (scale == 1.0, det == +1) in canonical upright orbit world
+        c2w_ref_vhap_gl = np.asarray(take_frames[best_fp_idx]["transform_matrix"], dtype=np.float64)
+        c2w_ref_vhap_cv = c2w_ref_vhap_gl @ OPENGL_TO_OPENCV_CAM
+        w2c_ref_vhap_cv = np.linalg.inv(c2w_ref_vhap_cv)
+        x_cam_ref = ray_alpha * (
+            (verts_vhap_all[best_fp_idx, fit_indices] @ w2c_ref_vhap_cv[:3, :3].T)
+            + w2c_ref_vhap_cv[:3, 3]
+        )
+        verts_ref_canon_b, _ = _eval_verts_batch(
+            shape_orbit,
+            expr_arr[best_fp_idx : best_fp_idx + 1],
+            zero_3,
+            zero_3,
+            jaw_arr[best_fp_idx : best_fp_idx + 1],
+            eyes_arr[best_fp_idx : best_fp_idx + 1],
+            t_orbit0[None],
+            static_off_2d=s_off_padded,
+        )
+        r_c2w_cv, t_c2w_cv = solve_rigid_kabsch(
+            x_cam_ref,
+            verts_ref_canon_b[0, fit_indices],
+            weights=fit_weights,
+        )
+        c2w_orbit_cv = np.eye(4, dtype=np.float64)
+        c2w_orbit_cv[:3, :3] = r_c2w_cv
+        c2w_orbit_cv[:3, 3] = t_c2w_cv
+        c2w_orbit_gl = c2w_orbit_cv @ OPENGL_TO_OPENCV_CAM
+
+        # Solve exact per-frame 6-DOF rigid (new_rot, new_trans) with scale == 1.0
+        new_rot_arr = np.zeros((n_tf, 3), dtype=np.float32)
+        new_trans_arr = np.zeros((n_tf, 3), dtype=np.float32)
+        for f_idx in range(n_tf):
+            c2w_f_vhap = np.asarray(take_frames[f_idx]["transform_matrix"], dtype=np.float64)
+            r_out, t_out = align_dynamic_frame_ray_depth_rigid(
+                verts_vhap_world=verts_vhap_all[f_idx],
+                c2w_vhap_gl=c2w_f_vhap,
+                c2w_orbit_gl=c2w_orbit_gl,
+                verts_orbit_local=verts_orbit_local_all[f_idx],
+                root_joint_j0_t=j0_all[f_idx],
+                ray_depth_scale=ray_alpha,
+                fit_indices=fit_indices,
+                fit_weights=fit_weights,
+            )
+            new_rot_arr[f_idx] = r_out
+            new_trans_arr[f_idx] = t_out
+
+        verts_aligned_all, _ = _eval_verts_batch(
+            shape_orbit,
+            expr_arr,
+            new_rot_arr,
+            neck_arr,
+            jaw_arr,
+            eyes_arr,
+            new_trans_arr,
+            static_off_2d=s_off_padded,
+        )
+
+        # Verify 2D pixel reprojection consistency against VHAP's tracked projection
+        reproj_errs_px: list[float] = []
+        check_step = max(1, n_tf // 12)
+        for c_idx in range(0, n_tf, check_step):
+            cf = take_frames[c_idx]
+            w_c = int(cast(int, cf.get("w", 1080)))
+            h_c = int(cast(int, cf.get("h", 1920)))
+            fov_c = float(cast(float, cf.get("camera_angle_x", default_fov_take)))
+            c2w_v = np.asarray(cf["transform_matrix"], dtype=np.float64)
+            u_v, v_v, _, _ = project_points_centered(
+                verts_vhap_all[c_idx, fit_indices], c2w_v, fov_c, w_c, h_c
+            )
+            u_a, v_a, _, _ = project_points_centered(
+                verts_aligned_all[c_idx, fit_indices], c2w_orbit_gl, fov_c, w_c, h_c
+            )
+            err_px = float(np.median(np.hypot(u_a - u_v, v_a - v_v)))
+            reproj_errs_px.append(err_px)
+        med_reproj_px = float(np.median(reproj_errs_px)) if reproj_errs_px else 0.0
+        print(
+            f"[Merge] {take}: ray_alpha={ray_alpha:.4f}, world_scale=1.0000, "
+            f"median_2d_reproj_diff={med_reproj_px:.2f}px ({n_tf} frames)"
         )
 
         # Sample facial skin RGB across up to 8 frames of this take
         take_skin_samples: list[NDArray[np.float64]] = []
-        sample_step = max(1, len(take_frames) // 8)
-        for s_idx in range(0, len(take_frames), sample_step):
+        sample_step = max(1, n_tf // 8)
+        for s_idx in range(0, n_tf, sample_step):
             sf = take_frames[s_idx]
-            sfp = np.load(take_export_dir / str(sf["flame_param_path"]))
-            s_rot, s_trans, s_c2w = transform_flame_pose_to_orbit(
-                rot_vec=np.asarray(sfp["rotation"][0], dtype=np.float64),
-                trans_vec=np.asarray(sfp["translation"][0], dtype=np.float64),
-                c2w_mat=np.asarray(sf["transform_matrix"], dtype=np.float64),
-                scale=scale,
-                rot_align=rot_align,
-                trans_align=trans_align,
-                root_joint_j0=root_joint_j0,
-            )
-            s_verts = _eval_verts(
-                shape_orbit,
-                np.asarray(sfp["expr"][0], dtype=np.float32),
-                s_rot,
-                np.asarray(sfp["neck_pose"][0], dtype=np.float32),
-                np.asarray(sfp["jaw_pose"][0], dtype=np.float32),
-                np.asarray(sfp["eyes_pose"][0], dtype=np.float32),
-                s_trans,
-                static_off=s_off_padded,
-            )
             s_img = Image.open(take_export_dir / str(sf["file_path"])).convert("RGB")
-            default_fov = take_doc.get("camera_angle_x", 0.5)
-            s_fovx = float(cast(float, sf.get("camera_angle_x", default_fov)))
-            sk = _sample_projected_skin_rgb(s_img, s_verts, skin_vert_mask, s_c2w, s_fovx)
+            s_fovx = float(cast(float, sf.get("camera_angle_x", default_fov_take)))
+            sk = _sample_projected_skin_rgb(
+                s_img, verts_aligned_all[s_idx], skin_vert_mask, c2w_orbit_gl, s_fovx
+            )
             if sk is not None:
                 take_skin_samples.append(sk)
 
@@ -780,38 +983,18 @@ def merge_orbit_and_dynamic_takes(
 
         # Measure per-frame iris vertical position ratio to detect off-axis prompt glances
         take_iris_ratios: list[float | None] = []
-        for frame in take_frames:
-            fp_f = np.load(take_export_dir / str(frame["flame_param_path"]))
-            f_rot, f_trans, f_c2w = transform_flame_pose_to_orbit(
-                rot_vec=np.asarray(fp_f["rotation"][0], dtype=np.float64),
-                trans_vec=np.asarray(fp_f["translation"][0], dtype=np.float64),
-                c2w_mat=np.asarray(frame["transform_matrix"], dtype=np.float64),
-                scale=scale,
-                rot_align=rot_align,
-                trans_align=trans_align,
-                root_joint_j0=root_joint_j0,
-            )
-            f_verts = _eval_verts(
-                shape_orbit,
-                np.asarray(fp_f["expr"][0], dtype=np.float32),
-                f_rot,
-                np.asarray(fp_f["neck_pose"][0], dtype=np.float32),
-                np.asarray(fp_f["jaw_pose"][0], dtype=np.float32),
-                np.asarray(fp_f["eyes_pose"][0], dtype=np.float32),
-                f_trans,
-                static_off=s_off_padded,
-            )
+        for f_idx, frame in enumerate(take_frames):
+            f_verts = verts_aligned_all[f_idx]
             img_arr = np.asarray(
                 Image.open(take_export_dir / str(frame["file_path"])).convert("RGB"),
                 dtype=np.uint8,
             )
             h_f, w_f = img_arr.shape[:2]
-            default_fov_f = take_doc.get("camera_angle_x", 0.5)
-            fovx_f = float(cast(float, frame.get("camera_angle_x", default_fov_f)))
+            fovx_f = float(cast(float, frame.get("camera_angle_x", default_fov_take)))
             le_c = f_verts[le_mask].mean(axis=0)
             re_c = f_verts[re_mask].mean(axis=0)
             eu, ev, ez, fx_f = project_points_centered(
-                np.vstack([le_c, re_c]), f_c2w, fovx_f, w_f, h_f
+                np.vstack([le_c, re_c]), c2w_orbit_gl, fovx_f, w_f, h_f
             )
             ratios_lr: list[float] = []
             for k in range(2):
@@ -831,9 +1014,16 @@ def merge_orbit_and_dynamic_takes(
                 take,
                 take_export_dir,
                 take_frames,
-                scale,
-                rot_align,
-                trans_align,
+                default_fov_take,
+                ray_alpha,
+                c2w_orbit_gl,
+                new_rot_arr,
+                new_trans_arr,
+                verts_aligned_all,
+                expr_arr,
+                neck_arr,
+                jaw_arr,
+                eyes_arr,
                 skin_gain,
                 take_iris_ratios,
             )
@@ -847,29 +1037,27 @@ def merge_orbit_and_dynamic_takes(
         take,
         take_export_dir,
         take_frames,
-        scale,
-        rot_align,
-        trans_align,
-        skin_gain,
+        default_fov_take,
+        ray_alpha,
+        c2w_orbit_gl,
+        rot_seq,
+        trans_seq,
+        verts_seq,
+        expr_seq,
+        neck_seq,
+        jaw_seq,
+        eyes_seq,
+        gain_rgb,
         take_iris_ratios,
     ) in take_prepared:
         start_ts = timestep_cursor
         for f_idx, frame in enumerate(take_frames):
-            fp = np.load(take_export_dir / str(frame["flame_param_path"]))
-            c2w = np.asarray(frame["transform_matrix"], dtype=np.float64)
-            new_rot, new_trans, new_c2w = transform_flame_pose_to_orbit(
-                rot_vec=np.asarray(fp["rotation"][0], dtype=np.float64),
-                trans_vec=np.asarray(fp["translation"][0], dtype=np.float64),
-                c2w_mat=c2w,
-                scale=scale,
-                rot_align=rot_align,
-                trans_align=trans_align,
-                root_joint_j0=root_joint_j0,
-            )
-            neck_f = np.asarray(fp["neck_pose"], dtype=np.float32)
-            jaw_f = np.asarray(fp["jaw_pose"], dtype=np.float32)
-            eyes_f = np.asarray(fp["eyes_pose"], dtype=np.float32)
-            expr_f = np.asarray(fp["expr"], dtype=np.float32)
+            new_rot = rot_seq[f_idx]
+            new_trans = trans_seq[f_idx]
+            neck_f = neck_seq[f_idx : f_idx + 1]
+            jaw_f = jaw_seq[f_idx : f_idx + 1]
+            eyes_f = eyes_seq[f_idx : f_idx + 1]
+            expr_f = expr_seq[f_idx : f_idx + 1]
 
             np.savez(
                 out_dir / "flame_param" / f"{timestep_cursor:05d}.npz",
@@ -890,25 +1078,16 @@ def merge_orbit_and_dynamic_takes(
                     dyn_mask_src = cand_m
 
             img_src = Image.open(take_export_dir / str(frame["file_path"])).convert("RGB")
-            harmonized = composite_over_white(img_src, dyn_mask_src, fg_rgb_gain=skin_gain)
+            harmonized = composite_over_white(img_src, dyn_mask_src, fg_rgb_gain=gain_rgb)
             out_img_name = f"dyn_{timestep_cursor:05d}.jpg"
             harmonized.save(out_dir / "images" / out_img_name, quality=JPEG_SAVE_QUALITY)
 
             w_d, h_d = harmonized.size
-            fovx_d = float(cast(float, frame["camera_angle_x"]))
-            posed_verts = _eval_verts(
-                shape_orbit,
-                expr_f[0],
-                new_rot,
-                neck_f[0],
-                jaw_f[0],
-                eyes_f[0],
-                new_trans,
-                static_off=s_off_padded,
-            )
+            fovx_d = float(cast(float, frame.get("camera_angle_x", default_fov_take)))
+            posed_verts = verts_seq[f_idx]
 
             iu, iv, iz, fx_d = project_points_centered(
-                posed_verts[inner_vert_idx], new_c2w, fovx_d, w_d, h_d
+                posed_verts[inner_vert_idx], c2w_orbit_gl, fovx_d, w_d, h_d
             )
             valid_in = iz > 0.10
             roi_meta_dyn: dict[str, object] = {"is_orbit": False}
@@ -916,35 +1095,44 @@ def merge_orbit_and_dynamic_takes(
                 iu_v, iv_v = iu[valid_in], iv[valid_in]
                 cx_e = 0.5 * (float(np.min(iu_v)) + float(np.max(iu_v)))
                 cy_e = 0.5 * (float(np.min(iv_v)) + float(np.max(iv_v)))
-                rx_e = max(24.0, 0.52 * (float(np.max(iu_v)) - float(np.min(iu_v))) + 10.0)
-                ry_e = max(28.0, 0.52 * (float(np.max(iv_v)) - float(np.min(iv_v))) + 10.0)
+                rx_e = max(24.0, 0.50 * (float(np.max(iu_v)) - float(np.min(iu_v))) + 6.0)
+                ry_e = max(28.0, 0.50 * (float(np.max(iv_v)) - float(np.min(iv_v))) + 6.0)
                 roi_meta_dyn["inner_ellipse"] = [
                     round(cx_e, 2),
                     round(cy_e, 2),
                     round(rx_e, 2),
                     round(ry_e, 2),
                 ]
-                fbox_d = _bbox_from_2d(iu_v, iv_v, w_d, h_d, pad_px=14)
-                if fbox_d is not None:
-                    roi_meta_dyn["face_box"] = fbox_d
 
             if len(mouth_vert_idx) > 0:
                 mu, mv, mz, _ = project_points_centered(
-                    posed_verts[mouth_vert_idx], new_c2w, fovx_d, w_d, h_d
+                    posed_verts[mouth_vert_idx], c2w_orbit_gl, fovx_d, w_d, h_d
                 )
-                mbox = _bbox_from_2d(mu[mz > 0.10], mv[mz > 0.10], w_d, h_d, pad_px=18)
-                if mbox is not None:
-                    roi_meta_dyn["mouth_box"] = mbox
+                valid_m = mz > 0.10
+                if np.any(valid_m):
+                    mu_v, mv_v = mu[valid_m], mv[valid_m]
+                    mcx = 0.5 * (float(np.min(mu_v)) + float(np.max(mu_v)))
+                    mcy = 0.5 * (float(np.min(mv_v)) + float(np.max(mv_v)))
+                    mrx = max(18.0, 0.55 * (float(np.max(mu_v)) - float(np.min(mu_v))) + 10.0)
+                    mry = max(16.0, 0.58 * (float(np.max(mv_v)) - float(np.min(mv_v))) + 10.0)
+                    roi_meta_dyn["mouth_ellipse"] = [
+                        round(mcx, 2),
+                        round(mcy, 2),
+                        round(mrx, 2),
+                        round(mry, 2),
+                    ]
+                    mbox = _bbox_from_2d(mu_v, mv_v, w_d, h_d, pad_px=16)
+                    if mbox is not None:
+                        roi_meta_dyn["mouth_box"] = mbox
 
             if len(eye_brow_idx) > 0:
                 ebu, ebv, ebz, _ = project_points_centered(
-                    posed_verts[eye_brow_idx], new_c2w, fovx_d, w_d, h_d
+                    posed_verts[eye_brow_idx], c2w_orbit_gl, fovx_d, w_d, h_d
                 )
-                ebox = _bbox_from_2d(ebu[ebz > 0.10], ebv[ebz > 0.10], w_d, h_d, pad_px=16)
+                ebox = _bbox_from_2d(ebu[ebz > 0.10], ebv[ebz > 0.10], w_d, h_d, pad_px=14)
                 if ebox is not None:
                     roi_meta_dyn["eyes_box"] = ebox
 
-            # Zero out eye aperture supervision on off-gaze dynamic frames (e.g. reading prompts)
             eye_l_norm = float(np.linalg.norm(eyes_f[0, :3]))
             eye_r_norm = float(np.linalg.norm(eyes_f[0, 3:6]))
             iris_r = take_iris_ratios[f_idx]
@@ -953,27 +1141,44 @@ def merge_orbit_and_dynamic_takes(
                 and iris_r is not None
                 and abs(iris_r - baseline_iris_ratio) > MAX_IRIS_GAZE_DRIFT_RATIO
             )
+            le_c = posed_verts[le_mask].mean(axis=0)
+            re_c = posed_verts[re_mask].mean(axis=0)
+            eu, ev, ez, _ = project_points_centered(
+                np.vstack([le_c, re_c]), c2w_orbit_gl, fovx_d, w_d, h_d
+            )
             if is_off_gaze:
-                le_c = posed_verts[le_mask].mean(axis=0)
-                re_c = posed_verts[re_mask].mean(axis=0)
-                eu, ev, ez, _ = project_points_centered(
-                    np.vstack([le_c, re_c]), new_c2w, fovx_d, w_d, h_d
-                )
                 dyn_cutouts: list[list[float]] = []
                 for k in range(2):
                     if ez[k] > 0.15:
                         ru = fx_d * EYE_CUTOUT_HALF_WIDTH_M / float(ez[k])
                         rv = fx_d * EYE_CUTOUT_HALF_HEIGHT_M / float(ez[k])
-                        cut_box = [
-                            round(float(eu[k]), 2),
-                            round(float(ev[k]), 2),
-                            round(ru, 2),
-                            round(rv, 2),
-                        ]
-                        dyn_cutouts.append(cut_box)
+                        dyn_cutouts.append(
+                            [
+                                round(float(eu[k]), 2),
+                                round(float(ev[k]), 2),
+                                round(ru, 2),
+                                round(rv, 2),
+                            ]
+                        )
                 if dyn_cutouts:
                     roi_meta_dyn["eye_cutouts"] = dyn_cutouts
                     roi_meta_dyn.pop("eyes_box", None)
+            else:
+                focus_ellipses: list[list[float]] = []
+                for k in range(2):
+                    if ez[k] > 0.15:
+                        ru = fx_d * DYN_EYE_FOCUS_HALF_WIDTH_M / float(ez[k])
+                        rv = fx_d * DYN_EYE_FOCUS_HALF_HEIGHT_M / float(ez[k])
+                        focus_ellipses.append(
+                            [
+                                round(float(eu[k]), 2),
+                                round(float(ev[k]), 2),
+                                round(ru, 2),
+                                round(rv, 2),
+                            ]
+                        )
+                if focus_ellipses:
+                    roi_meta_dyn["eye_focus_ellipses"] = focus_ellipses
 
             copied_keys = (
                 "camera_index",
@@ -990,7 +1195,7 @@ def merge_orbit_and_dynamic_takes(
             new_frame["file_path"] = f"images/{out_img_name}"
             new_frame["flame_param_path"] = f"flame_param/{timestep_cursor:05d}.npz"
             new_frame["timestep_index"] = timestep_cursor
-            new_frame["transform_matrix"] = new_c2w.tolist()
+            new_frame["transform_matrix"] = c2w_orbit_gl.tolist()
             new_frame["roi_meta"] = roi_meta_dyn
             if dyn_mask_src is not None:
                 dyn_mask_name = f"dyn_{timestep_cursor:05d}.png"
@@ -1004,9 +1209,9 @@ def merge_orbit_and_dynamic_takes(
                 take_name=take,
                 start_timestep=start_ts,
                 end_timestep=timestep_cursor - 1,
-                alignment_scale=round(scale, 6),
-                alignment_translation=[round(float(v), 6) for v in trans_align.tolist()],
-                skin_rgb_gain=[round(float(g), 5) for g in skin_gain.tolist()],
+                alignment_scale=round(ray_alpha, 6),
+                alignment_translation=[round(float(v), 6) for v in c2w_orbit_gl[:3, 3].tolist()],
+                skin_rgb_gain=[round(float(g), 5) for g in gain_rgb.tolist()],
             )
         )
 

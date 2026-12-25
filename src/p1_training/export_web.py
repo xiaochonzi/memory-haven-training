@@ -35,9 +35,13 @@ LEGACY_WEB_TAKE_FILENAMES: dict[str, str] = {
     "take_0005": "drive_take5.bin",
 }
 
-MIN_EXPORT_INNER_OPACITY: float = 0.005
-MAX_EXPORT_WORLD_SCALE_M: float = 0.0060
-MAX_EXPORT_METRIC_OFFSET_M: float = 0.0150
+MIN_EXPORT_INNER_OPACITY: float = 0.008
+MAX_EXPORT_WORLD_SCALE_M: float = 0.0030
+MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0022
+MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0014
+MAX_EXPORT_SKIN_OUTWARD_NORMAL_M: float = 0.0045
+MAX_EXPORT_INWARD_NORMAL_M: float = -0.0110
+MAX_EXPORT_TANGENTIAL_M: float = 0.0075
 NECK_NOD_DAMPING: float = 0.55
 MAX_NECK_NOD_RAD: float = 0.115
 MAX_EYES_POSE_RAD: float = 0.10
@@ -329,14 +333,32 @@ def export_web_bundle(
             base_faces,
         )
         sf_inner = np.maximum(base_face_scales[binding], 1e-5).astype(np.float32)
-        local_scale = np.minimum(local_scale, MAX_EXPORT_WORLD_SCALE_M / sf_inner[:, None]).astype(
+        is_eye_b = (
+            outer_bundle.eye_region_face_mask[binding]
+            if outer_bundle is not None and len(outer_bundle.eye_region_face_mask) > 0
+            else np.zeros(len(binding), dtype=np.bool_)
+        )
+        max_sc_m = np.where(
+            is_eye_b, MAX_EXPORT_EYE_WORLD_SCALE_M, MAX_EXPORT_WORLD_SCALE_M
+        ).astype(np.float32)
+        local_scale = np.minimum(local_scale, max_sc_m[:, None] / sf_inner[:, None]).astype(
             np.float32
         )
-        off_norm = np.linalg.norm(local_xyz, axis=1) * sf_inner
-        over_off = off_norm > MAX_EXPORT_METRIC_OFFSET_M
-        if np.any(over_off):
-            shrink = (MAX_EXPORT_METRIC_OFFSET_M / np.maximum(off_norm[over_off], 1e-6))[:, None]
-            local_xyz[over_off] = (local_xyz[over_off] * shrink).astype(np.float32)
+
+        metric_xyz = local_xyz * sf_inner[:, None]
+        max_out_n = np.where(
+            is_eye_b, MAX_EXPORT_EYE_OUTWARD_NORMAL_M, MAX_EXPORT_SKIN_OUTWARD_NORMAL_M
+        ).astype(np.float32)
+        min_in_n = np.where(is_eye_b, -0.0040, MAX_EXPORT_INWARD_NORMAL_M).astype(np.float32)
+        metric_xyz[:, 1] = np.clip(metric_xyz[:, 1], min_in_n, max_out_n)
+        tang_norm = np.hypot(metric_xyz[:, 0], metric_xyz[:, 2])
+        max_tang = np.where(is_eye_b, 0.0040, MAX_EXPORT_TANGENTIAL_M).astype(np.float32)
+        over_t = tang_norm > max_tang
+        if np.any(over_t):
+            t_shrink = max_tang[over_t] / np.maximum(tang_norm[over_t], 1e-7)
+            metric_xyz[over_t, 0] *= t_shrink
+            metric_xyz[over_t, 2] *= t_shrink
+        local_xyz = (metric_xyz / sf_inner[:, None]).astype(np.float32)
 
         keep_inner = opacity >= MIN_EXPORT_INNER_OPACITY
         local_xyz = local_xyz[keep_inner]

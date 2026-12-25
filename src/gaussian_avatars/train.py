@@ -16,8 +16,10 @@ import sys
 import uuid
 from argparse import ArgumentParser, Namespace
 
+import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -38,8 +40,52 @@ except ImportError:
     TENSORBOARD_FOUND = False
 
 ORBIT_SAMPLE_PROBABILITY = 0.45
+ORBIT_IRIS_SOFT_FLOOR = 0.02
+DYNAMIC_SKIN_BASE_WEIGHT = 0.08
 MAX_INNER_SPLATS = 115_000
 _COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _preload_orbit_cameras_to_gpu(orbit_cams) -> bool:
+    if not orbit_cams or not torch.cuda.is_available():
+        return False
+    total_vram = torch.cuda.get_device_properties(0).total_memory
+    if total_vram < 12 * (1024**3):
+        return False
+    loaded_bytes = 0
+    for cam in orbit_cams:
+        target_wh = (int(cam.image_width), int(cam.image_height))
+        img = Image.open(cam.image_path).convert("RGB")
+        if img.size != target_wh:
+            img = img.resize(target_wh, Image.Resampling.BILINEAR)
+        rgb_t = (
+            torch.from_numpy(np.asarray(img, dtype=np.uint8))
+            .permute(2, 0, 1)
+            .contiguous()
+            .cuda(non_blocking=True)
+        )
+        cam._cached_rgb_u8 = rgb_t
+        loaded_bytes += int(rgb_t.numel())
+        mask_path = getattr(cam, "mask_path", None)
+        if mask_path is not None and os.path.isfile(mask_path):
+            m_img = Image.open(mask_path).convert("L")
+            if m_img.size != target_wh:
+                m_img = m_img.resize(target_wh, Image.Resampling.BILINEAR)
+            m_t = (
+                torch.from_numpy(np.asarray(m_img, dtype=np.uint8))
+                .unsqueeze(0)
+                .contiguous()
+                .cuda(non_blocking=True)
+            )
+            cam._cached_mask_u8 = m_t
+            loaded_bytes += int(m_t.numel())
+        else:
+            cam._cached_mask_u8 = None
+    print(
+        f"[VRAMCache] Preloaded {len(orbit_cams)} orbit views + masks into GPU VRAM "
+        f"({loaded_bytes / (1024**2):.1f} MiB)"
+    )
+    return True
 
 
 def _get_pixel_grid(height: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -63,6 +109,24 @@ def _scale_box(box, sx: float, sy: float, width: int, height: int):
     return x0, y0, x1, y1
 
 
+def _smooth_ellipse_mask(
+    xs: torch.Tensor,
+    ys: torch.Tensor,
+    cx_s: float,
+    cy_s: float,
+    rx_s: float,
+    ry_s: float,
+    power: float = 2.4,
+    inner_r: float = 0.85,
+    fade_w: float = 0.25,
+) -> torch.Tensor:
+    dx = ((xs - cx_s).abs() / max(4.0, rx_s)).pow(power)
+    dy = ((ys - cy_s).abs() / max(3.0, ry_s)).pow(power)
+    r_norm = (dx + dy).clamp_min(1e-12).pow(1.0 / power)
+    t_fade = ((r_norm - inner_r) / fade_w).clamp(0.0, 1.0)
+    return 0.5 * (1.0 + torch.cos(math.pi * t_fade))
+
+
 def _build_spatial_weight_map(viewpoint_cam, height: int, width: int) -> torch.Tensor:
     roi_meta = getattr(viewpoint_cam, "roi_meta", None)
     if not isinstance(roi_meta, dict):
@@ -71,19 +135,72 @@ def _build_spatial_weight_map(viewpoint_cam, height: int, width: int) -> torch.T
     sx = float(width) / max(1.0, float(getattr(viewpoint_cam, "orig_width", width)))
     sy = float(height) / max(1.0, float(getattr(viewpoint_cam, "orig_height", height)))
     xs, ys = _get_pixel_grid(height, width)
+    is_orbit = bool(roi_meta.get("is_orbit", False))
     weight = torch.ones((1, height, width), dtype=torch.float32, device="cuda")
 
-    if not roi_meta.get("is_orbit", False) and "inner_ellipse" in roi_meta:
-        cx_e, cy_e, rx_e, ry_e = roi_meta["inner_ellipse"]
-        cx_s = float(cx_e) * sx
-        cy_s = float(cy_e) * sy
-        rx_s = max(12.0, float(rx_e) * sx)
-        ry_s = max(12.0, float(ry_e) * sy)
-        dx = ((xs - cx_s).abs() / rx_s).pow(2.6)
-        dy = ((ys - cy_s).abs() / ry_s).pow(2.6)
-        r_norm = (dx + dy).clamp_min(1e-12).pow(1.0 / 2.6)
-        t_fade = ((r_norm - 0.88) / 0.24).clamp(0.0, 1.0)
-        weight = 0.5 * (1.0 + torch.cos(math.pi * t_fade))
+    if is_orbit:
+        softboxes = roi_meta.get("orbit_iris_softboxes")
+        if isinstance(softboxes, list):
+            for item in softboxes:
+                if not isinstance(item, list) or len(item) != 4:
+                    continue
+                eu = float(item[0]) * sx
+                ev = float(item[1]) * sy
+                ru = max(3.0, float(item[2]) * sx)
+                rv = max(2.5, float(item[3]) * sy)
+                de = torch.sqrt(((xs - eu) / ru).pow(2) + ((ys - ev) / rv).pow(2) + 1e-12)
+                t_eye = ((de - 0.70) / 0.38).clamp(0.0, 1.0)
+                soft_w = ORBIT_IRIS_SOFT_FLOOR + (1.0 - ORBIT_IRIS_SOFT_FLOOR) * (
+                    0.5 * (1.0 - torch.cos(math.pi * t_eye))
+                )
+                weight = weight * soft_w
+    else:
+        if "inner_ellipse" in roi_meta:
+            cx_e, cy_e, rx_e, ry_e = roi_meta["inner_ellipse"]
+            outer_env = _smooth_ellipse_mask(
+                xs,
+                ys,
+                float(cx_e) * sx,
+                float(cy_e) * sy,
+                float(rx_e) * sx,
+                float(ry_e) * sy,
+                power=2.6,
+                inner_r=0.88,
+                fade_w=0.24,
+            )
+            focus = torch.full_like(outer_env, DYNAMIC_SKIN_BASE_WEIGHT)
+            mouth_ell = roi_meta.get("mouth_ellipse")
+            if isinstance(mouth_ell, list) and len(mouth_ell) == 4:
+                m_mask = _smooth_ellipse_mask(
+                    xs,
+                    ys,
+                    float(mouth_ell[0]) * sx,
+                    float(mouth_ell[1]) * sy,
+                    float(mouth_ell[2]) * sx,
+                    float(mouth_ell[3]) * sy,
+                    power=2.2,
+                    inner_r=0.82,
+                    fade_w=0.28,
+                )
+                focus = torch.maximum(focus, m_mask)
+            eye_focus = roi_meta.get("eye_focus_ellipses")
+            if isinstance(eye_focus, list):
+                for item in eye_focus:
+                    if not isinstance(item, list) or len(item) != 4:
+                        continue
+                    e_mask = _smooth_ellipse_mask(
+                        xs,
+                        ys,
+                        float(item[0]) * sx,
+                        float(item[1]) * sy,
+                        float(item[2]) * sx,
+                        float(item[3]) * sy,
+                        power=2.0,
+                        inner_r=0.78,
+                        fade_w=0.30,
+                    )
+                    focus = torch.maximum(focus, e_mask)
+            weight = outer_env * focus
 
     cutouts = roi_meta.get("eye_cutouts")
     if isinstance(cutouts, list):
@@ -162,20 +279,27 @@ def training(
     dynamic_cams = [c for c in all_train_cams if getattr(c, "timestep", 0) != 0]
 
     use_balanced_sampling = len(orbit_cams) > 0 and len(dynamic_cams) > 0
+    orbit_vram_cached = False
     if use_balanced_sampling:
         print(
             f"[Sampler] Balanced sampling enabled: {len(orbit_cams)} orbit views "
             f"({int(ORBIT_SAMPLE_PROBABILITY * 100)}%) + {len(dynamic_cams)} dynamic frames "
             f"({int((1.0 - ORBIT_SAMPLE_PROBABILITY) * 100)}%)"
         )
-        loader_orbit = DataLoader(
-            CameraDataset(orbit_cams),
-            batch_size=None,
-            shuffle=True,
-            num_workers=4,
-            pin_memory=True,
-            persistent_workers=True,
-        )
+        orbit_vram_cached = _preload_orbit_cameras_to_gpu(orbit_cams)
+        if orbit_vram_cached:
+            loader_orbit = None
+            iter_orbit = None
+        else:
+            loader_orbit = DataLoader(
+                CameraDataset(orbit_cams),
+                batch_size=None,
+                shuffle=True,
+                num_workers=4,
+                pin_memory=True,
+                persistent_workers=True,
+            )
+            iter_orbit = iter(loader_orbit)
         loader_dynamic = DataLoader(
             CameraDataset(dynamic_cams),
             batch_size=None,
@@ -184,7 +308,6 @@ def training(
             pin_memory=True,
             persistent_workers=True,
         )
-        iter_orbit = iter(loader_orbit)
         iter_dynamic = iter(loader_dynamic)
         loader_camera_train = None
         iter_camera_train = None
@@ -257,16 +380,19 @@ def training(
 
         gaussians.update_learning_rate(iteration)
 
-        if iteration % 1000 == 0:
+        if iteration % 1000 == 0 and not getattr(gaussians, "is_warm_started", False):
             gaussians.oneupSHdegree()
 
         if use_balanced_sampling:
             if random.random() < ORBIT_SAMPLE_PROBABILITY:
-                try:
-                    viewpoint_cam = next(iter_orbit)
-                except StopIteration:
-                    iter_orbit = iter(loader_orbit)
-                    viewpoint_cam = next(iter_orbit)
+                if orbit_vram_cached:
+                    viewpoint_cam = random.choice(orbit_cams)
+                else:
+                    try:
+                        viewpoint_cam = next(iter_orbit)
+                    except StopIteration:
+                        iter_orbit = iter(loader_orbit)
+                        viewpoint_cam = next(iter_orbit)
             else:
                 try:
                     viewpoint_cam = next(iter_dynamic)
@@ -285,7 +411,12 @@ def training(
 
         if (iteration - 1) == debug_from:
             pipe.debug = True
-        has_fg_mask = getattr(viewpoint_cam, "gt_alpha_mask", None) is not None
+        cached_rgb_u8 = getattr(viewpoint_cam, "_cached_rgb_u8", None)
+        cached_mask_u8 = getattr(viewpoint_cam, "_cached_mask_u8", None)
+        has_fg_mask = (
+            cached_mask_u8 is not None
+            or getattr(viewpoint_cam, "gt_alpha_mask", None) is not None
+        )
         bg_iter = (
             torch.rand(3, dtype=torch.float32, device="cuda") if has_fg_mask else background
         )
@@ -297,13 +428,19 @@ def training(
         visibility_filter = render_pkg["visibility_filter"]
         radii = render_pkg["radii"]
 
-        gt_image = viewpoint_cam.original_image.cuda()
+        if cached_rgb_u8 is not None:
+            gt_image = cached_rgb_u8.float().div_(255.0)
+        else:
+            gt_image = viewpoint_cam.original_image.cuda()
         img_h, img_w = int(image.shape[1]), int(image.shape[2])
         weight_map = _build_spatial_weight_map(viewpoint_cam, img_h, img_w)
 
         losses = {}
         if has_fg_mask:
-            alpha_m = viewpoint_cam.gt_alpha_mask.cuda()
+            if cached_mask_u8 is not None:
+                alpha_m = cached_mask_u8.float().div_(255.0)
+            else:
+                alpha_m = viewpoint_cam.gt_alpha_mask.cuda()
             fg_premult = (gt_image - (1.0 - alpha_m)).clamp(0.0, 1.0)
             gt_image = fg_premult + bg_iter[:, None, None] * (1.0 - alpha_m)
             if render_pkg.get("alpha") is not None:
@@ -462,8 +599,9 @@ def training(
                     if hasattr(gaussians, "apply_metric_safety_clamps"):
                         gaussians.apply_metric_safety_clamps()
 
-                if iteration % opt.opacity_reset_interval == 0 or (
-                    dataset.white_background and iteration == opt.densify_from_iter
+                if not getattr(gaussians, "is_warm_started", False) and (
+                    iteration % opt.opacity_reset_interval == 0
+                    or (dataset.white_background and iteration == opt.densify_from_iter)
                 ):
                     gaussians.reset_opacity()
 

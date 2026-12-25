@@ -9,11 +9,14 @@ from PIL import Image
 from scipy.spatial.transform import Rotation
 
 from p1_training.merge import (
+    align_dynamic_frame_ray_depth_rigid,
     composite_over_white,
     compute_umeyama_similarity,
     convert_orbit_c2w_to_upright_world,
+    project_points_centered,
     recenter_image_to_principal_point,
     resolve_orbit_to_upright_canonical_transform,
+    solve_rigid_kabsch,
     transform_flame_pose_to_orbit,
 )
 
@@ -168,3 +171,57 @@ def test_recenter_image_to_principal_point_shifts_feature_to_centered_ray() -> N
     dst_y = height // 2 + dy
     assert int(recentered[dst_y, dst_x]) >= 250
     assert int(recentered[src_y, src_x]) == 0
+
+
+def test_align_dynamic_frame_ray_depth_rigid_preserves_exact_2d_projection() -> None:
+    """Ray-depth scale=1 rigid alignment must preserve 0.000px 2D projection even when alpha!=1."""
+    rng = np.random.default_rng(314)
+    n_verts = 80
+    fit_idx = np.arange(n_verts)
+    fit_w = np.ones(n_verts, dtype=np.float64)
+
+    # Orbit-shaped unrotated local mesh (scale = 1.0)
+    j0_t = np.array([-0.001, 0.005, -0.014], dtype=np.float64)
+    v_orbit_local = rng.uniform(-0.05, 0.05, size=(n_verts, 3)).astype(np.float64)
+
+    # VHAP tracked take mesh has slightly larger metric scale (1 / 0.968) + arbitrary global pose
+    ray_alpha = 0.968
+    v_take_local = v_orbit_local / ray_alpha
+    r_vhap = Rotation.from_euler("xyz", [-8.0, 5.5, -2.0], degrees=True).as_matrix()
+    t_vhap = np.array([0.012, -0.025, 0.040], dtype=np.float64)
+    v_vhap_world = (v_take_local @ r_vhap.T) + t_vhap
+
+    c2w_vhap_gl = np.eye(4, dtype=np.float64)
+    c2w_vhap_gl[:3, 3] = [0.01, -0.02, 1.15]
+
+    c2w_orbit_gl = np.eye(4, dtype=np.float64)
+    c2w_orbit_gl[:3, :3] = Rotation.from_euler("y", 4.0, degrees=True).as_matrix()
+    c2w_orbit_gl[:3, 3] = [-0.03, 0.01, 1.10]
+
+    new_rot, new_trans = align_dynamic_frame_ray_depth_rigid(
+        verts_vhap_world=v_vhap_world,
+        c2w_vhap_gl=c2w_vhap_gl,
+        c2w_orbit_gl=c2w_orbit_gl,
+        verts_orbit_local=v_orbit_local,
+        root_joint_j0_t=j0_t,
+        ray_depth_scale=ray_alpha,
+        fit_indices=fit_idx,
+        fit_weights=fit_w,
+    )
+
+    r0_new = Rotation.from_rotvec(new_rot.astype(np.float64)).as_matrix()
+    v_orbit_posed = ((v_orbit_local - j0_t) @ r0_new.T) + j0_t + new_trans.astype(np.float64)
+
+    # Verify rigid unit-scale preservation on orbit mesh AND 0.00px 2D projection match vs VHAP!
+    d_orig = np.linalg.norm(v_orbit_local[1:] - v_orbit_local[0], axis=1)
+    d_posed = np.linalg.norm(v_orbit_posed[1:] - v_orbit_posed[0], axis=1)
+    np.testing.assert_allclose(d_posed, d_orig, atol=1e-6)
+
+    u_vhap, v_vhap, _, _ = project_points_centered(v_vhap_world, c2w_vhap_gl, 0.52, 1080, 1920)
+    u_orb, v_orb, _, _ = project_points_centered(v_orbit_posed, c2w_orbit_gl, 0.52, 1080, 1920)
+    np.testing.assert_allclose(u_orb, u_vhap, atol=1e-3)
+    np.testing.assert_allclose(v_orb, v_vhap, atol=1e-3)
+
+    r_kab, t_kab = solve_rigid_kabsch(v_orbit_local, v_orbit_posed, weights=fit_w)
+    assert abs(float(np.linalg.det(r_kab)) - 1.0) < 1e-10
+    assert np.isfinite(t_kab).all()

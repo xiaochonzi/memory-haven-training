@@ -80,10 +80,10 @@ class TrackingConst(IntEnum):
 
 
 class TrainingConst(IntEnum):
-    """Default GaussianAvatars training parameters (matching Colab L4 full-frame 50k)."""
+    """Default GaussianAvatars training parameters (P0 warm-started full-frame 18k)."""
 
-    ITERATIONS = 50_000
-    SAVE_INTERVAL = 10_000
+    ITERATIONS = 18_000
+    SAVE_INTERVAL = 6_000
     RESOLUTION_SCALE = 1
     SH_DEGREE = 3
 

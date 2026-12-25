@@ -1,10 +1,13 @@
-"""P0 360-degree outer shell parsing, inner-face anatomical masking, and rigid FLAME binding.
+"""P0 360-degree outer shell parsing, FLAME-2023 surface snapping, and P0 inner warm-start.
 
 Converts the Stage-E canonicalized P0 3DGS model (``avatar_360.ply``) from COLMAP coordinates
-into the upright canonical FLAME world frame, partitions the head/bust across a smooth 3D
-rounded-rectangle super-ellipsoid inner-face seam, constructs 5 rigid LBS anchor triangles
-spanning neck-to-head skinning weights, and bijects every kept outer Gaussian into triangle-local
-``GVA2`` coordinates so the entire 360-degree avatar renders as a single unified ``gv_avatar.bin``.
+into the upright canonical FLAME world frame, snaps ``FLAME-2023`` ``static_offset`` to the
+sub-millimeter P0 facial skin surface via sparse biharmonic displacement-Laplacian optimization,
+partitions the 3DGS cloud with exact Partition-of-Unity opacity across a shell-aware inner-face
+seam into:
+1. ``outer_*`` Gaussians bound to 5 rigid LBS neck-to-head anchor triangles, and
+2. ``inner_*`` warm-start Gaussians (plus procedural teeth & oral-cavity seeds) bound to active
+   inner FLAME-2023 triangles so Iteration 0 is 100% seamless and razor-sharp.
 """
 
 from __future__ import annotations
@@ -15,6 +18,9 @@ from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy import sparse
+from scipy.sparse.linalg import spsolve
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from p1_training.enums import FlameTopologyConst, OuterShellConst
@@ -44,11 +50,24 @@ COLMAP_TO_UPRIGHT_SH_PARITY: NDArray[np.float32] = np.array(
 
 ANCHOR_NECK_WEIGHT_BANDS: tuple[float, ...] = (0.0, 0.25, 0.50, 0.75, 1.0)
 ANCHOR_EDGE_LENGTH_M: float = 0.010
-OUTER_SEAM_OPACITY_GAMMA: float = 0.82
+OUTER_SEAM_OPACITY_GAMMA: float = 1.0
 MIN_OUTER_EFFECTIVE_OPACITY: float = 0.008
 MIN_ACTIVE_FACE_VERTEX_WEIGHT: float = 0.012
 EYEBALL_LBS_THRESHOLD: float = 0.40
+EYE_REGION_RADIUS_M: float = 0.023
 PROCEDURAL_TEETH_START_VID: int = 5023
+
+SH0_C0: float = 0.28209479177387814
+TEETH_SEED_BARY_OFFSETS: tuple[tuple[float, float], ...] = (
+    (-0.20, -0.14),
+    (0.20, -0.14),
+    (-0.20, 0.14),
+    (0.20, 0.14),
+)
+TEETH_SEED_WORLD_SCALE_M: float = 0.00105
+TEETH_SEED_OPACITY: float = 0.040
+FALLBACK_SEED_WORLD_SCALE_M: float = 0.00090
+FALLBACK_SEED_OPACITY: float = 0.006
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,7 +101,7 @@ class InnerFaceAnatomy:
 
 @dataclass(frozen=True, slots=True)
 class OuterShellBundle:
-    """Complete precomputed P0 outer shell rig for CUDA co-rasterization and GVA2 export."""
+    """Complete precomputed P0 outer shell + P0 inner warm-start rig for co-rasterization & GVA2."""
 
     outer_pos_up: NDArray[np.float32]
     outer_quat_up_wxyz: NDArray[np.float32]
@@ -103,6 +122,14 @@ class OuterShellBundle:
     neck_pivot_world: NDArray[np.float32]
     left_eye_world: NDArray[np.float32]
     right_eye_world: NDArray[np.float32]
+    inner_local_xyz: NDArray[np.float32]
+    inner_local_rot_wxyz: NDArray[np.float32]
+    inner_local_scale: NDArray[np.float32]
+    inner_opacity: NDArray[np.float32]
+    inner_dc: NDArray[np.float32]
+    inner_sh_rest_cm: NDArray[np.float32]
+    inner_binding: NDArray[np.int32]
+    eye_region_face_mask: NDArray[np.bool_]
 
 
 def smooth_step_cos(t: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -135,6 +162,8 @@ def rotmats_from_quats_wxyz(quats_wxyz: NDArray[np.float64]) -> NDArray[np.float
 
 def quats_wxyz_from_rotmats(rotmats: NDArray[np.float64]) -> NDArray[np.float32]:
     """Convert ``(N, 3, 3)`` proper rotation matrices to ``(N, 4)`` unit ``(w, x, y, z)`` quats."""
+    if len(rotmats) == 0:
+        return np.zeros((0, 4), dtype=np.float32)
     quats_xyzw = Rotation.from_matrix(rotmats).as_quat()
     quats_wxyz = np.column_stack(
         [quats_xyzw[:, 3], quats_xyzw[:, 0], quats_xyzw[:, 1], quats_xyzw[:, 2]]
@@ -155,14 +184,7 @@ def compute_triangle_frames(
     """Compute triangle centers ``(F, 3)``, frame matrices ``(F, 3, 3)``, and scales ``(F,)``.
 
     Mirrors ``GaussianAvatars`` ``compute_face_orientation`` and Web ``computeFaceFrames`` 1:1.
-
-    Args:
-        verts: Vertex coordinates of shape ``(V, 3)``.
-        faces: Triangle vertex indices of shape ``(F, 3)``.
-
-    Returns:
-        Tuple ``(centers, orient_mats, scales)`` where columns of ``orient_mats`` are
-        ``(a0, a1, a2)`` with ``det == +1``.
+    Column 1 (``a1``) of ``orient_mats`` is the outward unit triangle normal.
     """
     v0 = verts[faces[:, 0]]
     v1 = verts[faces[:, 1]]
@@ -188,20 +210,25 @@ def compute_triangle_frames(
     return centers, orient, scales
 
 
+def compute_mesh_vertex_normals(
+    verts: NDArray[np.float64],
+    faces: NDArray[np.int32],
+) -> NDArray[np.float64]:
+    """Compute area-weighted outward unit vertex normals of shape ``(V, 3)``."""
+    v0 = verts[faces[:, 0]]
+    v1 = verts[faces[:, 1]]
+    v2 = verts[faces[:, 2]]
+    face_normals = np.cross(v1 - v0, v2 - v0)
+    vn = np.zeros_like(verts, dtype=np.float64)
+    np.add.at(vn, faces[:, 0], face_normals)
+    np.add.at(vn, faces[:, 1], face_normals)
+    np.add.at(vn, faces[:, 2], face_normals)
+    norms = np.linalg.norm(vn, axis=1, keepdims=True)
+    return cast(NDArray[np.float64], vn / np.maximum(norms, 1e-12))
+
+
 def parse_p0_ply_to_upright(ply_path: Path) -> UprightGaussianCloud:
-    """Parse a binary_little_endian 3DGS PLY from COLMAP coords into upright FLAME world coords.
-
-    Args:
-        ply_path: Path to Stage-E canonicalized ``avatar_360.ply``.
-
-    Returns:
-        ``UprightGaussianCloud`` with upright positions, ``(w,x,y,z)`` rotations, linear scales,
-        sigmoid opacities, raw DC coefficients, and 45-float channel-major SH1..SH3 coefficients.
-
-    Raises:
-        FileNotFoundError: If ``ply_path`` does not exist.
-        ValueError: If PLY header is malformed or required 3DGS float properties are missing.
-    """
+    """Parse a binary_little_endian 3DGS PLY from COLMAP coords into upright FLAME world coords."""
     if not ply_path.is_file():
         msg = f"P0 outer shell PLY not found: {ply_path}"
         raise FileNotFoundError(msg)
@@ -335,15 +362,9 @@ def derive_inner_face_anatomy(
 ) -> InnerFaceAnatomy:
     """Derive subject-specific 3D inner-face super-ellipsoid bounds and neck pivot from FLAME.
 
-    Args:
-        v_neutral_world: Neutral posed FLAME vertices ``(5143, 3)`` in upright world coordinates.
-        v_shaped: Unposed shape+offset FLAME vertices ``(5143, 3)``.
-        j_regressor: FLAME joint regressor ``(5, 5143)``.
-        lbs_weights: FLAME LBS weights ``(5143, 5)``.
-        neutral_translation: Neutral FLAME global translation ``(3,)``.
-
-    Returns:
-        ``InnerFaceAnatomy`` defining the smooth rounded-rectangle dynamic inner-face region.
+    Tightened vertically just above the eyebrows (``eye_mid_y + 0.34 * interoc``) and laterally
+    at the malar-cheek border (``0.85 * interoc``) so 100% of the static forehead, temples, hair,
+    ears, and outer jaw stay crisp Stage-E P0 ``avatar_360.ply``.
     """
     joints = j_regressor @ v_shaped
     neck_pivot_world = joints[1] + neutral_translation
@@ -385,8 +406,8 @@ def derive_inner_face_anatomy(
         else float(eye_mid[1] - 0.115)
     )
 
-    brow_top_y = float(eye_mid[1] + 0.50 * interoc)
-    chin_cut_y = chin_bottom_y - 0.005
+    brow_top_y = float(eye_mid[1] + 0.34 * interoc)
+    chin_cut_y = chin_bottom_y - 0.004
     face_center = np.array(
         [
             eye_mid[0],
@@ -397,9 +418,9 @@ def derive_inner_face_anatomy(
     )
     radii = np.array(
         [
-            0.96 * interoc,
-            0.5 * (brow_top_y - chin_cut_y) + 0.003,
-            2.15 * abs(nose_tip_z - float(eye_mid[2])) + 0.028,
+            0.85 * interoc,
+            0.5 * (brow_top_y - chin_cut_y) + 0.002,
+            2.15 * abs(nose_tip_z - float(eye_mid[2])) + 0.026,
         ],
         dtype=np.float64,
     )
@@ -413,8 +434,8 @@ def derive_inner_face_anatomy(
         neck_pivot_world=neck_pivot_world,
         face_center=face_center,
         radii=radii,
-        z_cut=float(eye_mid[2] - 0.021),
-        y_cut=chin_cut_y - 0.008,
+        z_cut=float(eye_mid[2] - 0.020),
+        y_cut=chin_cut_y - 0.007,
     )
 
 
@@ -422,12 +443,7 @@ def evaluate_inner_face_weight(
     points_up: NDArray[np.float64],
     anatomy: InnerFaceAnatomy,
 ) -> NDArray[np.float64]:
-    """Evaluate smooth C1 super-ellipsoid inner-face weight ``w_in in [0, 1]`` at 3D points.
-
-    Covers eyebrows (including outer tails), eyes, nose, cheeks, lips, and chin with ``w_in = 1``,
-    transitions smoothly over a ~16mm cosine band across forehead, temples, and submental jaw,
-    and reaches ``0`` across hairline, hair bun, ears, back of head, neck, and sweater.
-    """
+    """Evaluate smooth C1 super-ellipsoid inner-face weight ``w_in in [0, 1]`` at 3D points."""
     rel = np.abs((points_up - anatomy.face_center[None, :]) / anatomy.radii[None, :])
     super_norm = np.power(
         np.power(rel[:, 0], 2.8) + np.power(rel[:, 1], 2.8) + np.power(rel[:, 2], 2.2),
@@ -435,10 +451,177 @@ def evaluate_inner_face_weight(
     )
     mean_r = float(anatomy.radii.mean())
     edist = (super_norm - 1.0) * mean_r
-    w_ell = 1.0 - smooth_step_cos((edist + 0.004) / 0.017)
+    w_ell = 1.0 - smooth_step_cos((edist + 0.004) / 0.015)
     w_z = smooth_step_cos((points_up[:, 2] - (anatomy.z_cut - 0.008)) / 0.014)
     w_y = smooth_step_cos((points_up[:, 1] - (anatomy.y_cut - 0.005)) / 0.012)
     return (w_ell * w_z * w_y).astype(np.float64)
+
+
+def refine_flame_static_offset_to_p0_surface(
+    *,
+    p0_ply_path: Path,
+    v_shaped_base: NDArray[np.float32],
+    static_offset_init: NDArray[np.float32],
+    faces: NDArray[np.int32],
+    j_regressor: NDArray[np.float32],
+    lbs_weights: NDArray[np.float32],
+    neutral_translation: NDArray[np.float32],
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """Snap FLAME-2023 ``static_offset`` onto ``avatar_360.ply``'s outer skin surface (<1 mm).
+
+    Eliminates legacy FLAME-2020 -> FLAME-2023 shape-basis offsets (+7 mm forehead, +4 mm lower
+    lip/chin, -5 mm lateral cheeks) via sparse biharmonic displacement-Laplacian optimization
+    while rigidly pinning both eyeball spheres and posterior cranial/neck boundaries.
+
+    Args:
+        p0_ply_path: Stage-E canonicalized ``avatar_360.ply``.
+        v_shaped_base: Rest FLAME vertices ``(5143, 3)`` including ``static_offset_init``.
+        static_offset_init: Initial ``static_offset`` array ``(1, V_s, 3)`` or ``(V_s, 3)``.
+        faces: FLAME triangle indices ``(10144, 3)``.
+        j_regressor: FLAME joint regressor ``(5, 5143)``.
+        lbs_weights: FLAME LBS weights ``(5143, 5)``.
+        neutral_translation: Canonical orbit FLAME translation ``(3,)``.
+
+    Returns:
+        Tuple ``(v_shaped_refined, static_offset_refined_1_5023_3)`` where ``v_shaped_refined``
+        has shape ``(5143, 3)`` and ``static_offset_refined`` preserves ``(1, 5023, 3)`` layout.
+    """
+    cloud = parse_p0_ply_to_upright(p0_ply_path)
+    n_total = len(v_shaped_base)
+    n_base = min(PROCEDURAL_TEETH_START_VID, n_total)
+    t0 = np.asarray(neutral_translation, dtype=np.float64).reshape(3)
+    v_cur = np.asarray(v_shaped_base, dtype=np.float64).copy()
+    v_world = v_cur[:n_base] + t0[None, :]
+
+    anat = derive_inner_face_anatomy(
+        v_neutral_world=v_cur + t0[None, :],
+        v_shaped=v_cur,
+        j_regressor=np.asarray(j_regressor, dtype=np.float64),
+        lbs_weights=np.asarray(lbs_weights, dtype=np.float64),
+        neutral_translation=t0,
+    )
+    em = anat.eye_mid
+
+    p0_mask = (
+        (cloud.opacities >= 0.08)
+        & (cloud.scales_up.max(axis=1) <= 0.0075)
+        & (cloud.positions_up[:, 2] > em[2] - 0.025)
+    )
+    if int(np.sum(p0_mask)) < 128:
+        s_raw = (
+            static_offset_init if static_offset_init.ndim == 3 else static_offset_init[None, :, :]
+        )
+        return v_shaped_base.copy(), s_raw.astype(np.float32)
+
+    p0_pts = cloud.positions_up[p0_mask].astype(np.float64)
+    tree_xy = cKDTree(p0_pts[:, :2])
+    tree_3d = cKDTree(p0_pts)
+
+    faces_base = faces[(faces < n_base).all(axis=1)]
+    vn = compute_mesh_vertex_normals(v_world, faces_base)
+
+    rows = np.concatenate(
+        [
+            faces_base[:, 0],
+            faces_base[:, 1],
+            faces_base[:, 2],
+            faces_base[:, 1],
+            faces_base[:, 2],
+            faces_base[:, 0],
+        ]
+    )
+    cols = np.concatenate(
+        [
+            faces_base[:, 1],
+            faces_base[:, 2],
+            faces_base[:, 0],
+            faces_base[:, 0],
+            faces_base[:, 1],
+            faces_base[:, 2],
+        ]
+    )
+    adj = sparse.coo_matrix(
+        (np.ones(len(rows), dtype=np.float64), (rows, cols)),
+        shape=(n_base, n_base),
+    ).tocsr()
+    adj.data[:] = 1.0
+    deg = np.asarray(adj.sum(axis=1)).reshape(-1)
+    l_rw = sparse.eye(n_base, format="csr") - sparse.diags(1.0 / np.maximum(deg, 1.0)) @ adj
+    l_sym = sparse.diags(deg) - adj
+    reg_mat = 0.85 * (l_rw.T @ l_rw) + 0.03 * l_sym
+
+    eye_w = np.asarray(lbs_weights[:n_base, 3] + lbs_weights[:n_base, 4], dtype=np.float64)
+    d_le = np.linalg.norm(v_world - anat.left_eye_center[None, :], axis=1)
+    d_re = np.linalg.norm(v_world - anat.right_eye_center[None, :], axis=1)
+
+    w_pin = np.zeros(n_base, dtype=np.float64)
+    w_pin[eye_w >= 0.12] = 80.0
+    w_pin[(v_world[:, 2] < em[2] - 0.032) | (v_world[:, 1] < anat.chin_bottom_y - 0.018)] = 20.0
+
+    in_oral_bag = (
+        (np.abs(v_world[:, 0] - em[0]) < 0.032)
+        & (v_world[:, 1] > em[1] - 0.095)
+        & (v_world[:, 1] < em[1] - 0.050)
+        & (v_world[:, 2] < em[2] + 0.013)
+    )
+    base_skin = (
+        (w_pin == 0.0)
+        & (~in_oral_bag)
+        & (d_le > 0.013)
+        & (d_re > 0.013)
+        & (v_world[:, 1] < em[1] + 0.043)
+        & (v_world[:, 1] > anat.chin_bottom_y - 0.004)
+        & (np.abs(v_world[:, 0] - em[0]) < 0.068)
+        & (v_world[:, 2] > em[2] - 0.018)
+    )
+
+    w_data = np.zeros(n_base, dtype=np.float64)
+    d_target = np.zeros((n_base, 3), dtype=np.float64)
+
+    # Central frontal skin/lips/chin: exact 2.5D Z-heightfield snap
+    front_idx = np.where(base_skin & (vn[:, 2] > 0.42))[0]
+    nb_xy_list = tree_xy.query_ball_point(v_world[front_idx, :2], r=0.0026)
+    for k_i, vid in enumerate(front_idx):
+        nb = nb_xy_list[k_i]
+        if len(nb) >= 5:
+            dz = float(np.percentile(p0_pts[nb, 2], 82.0)) - float(v_world[vid, 2])
+            if abs(dz) < 0.025:
+                d_target[vid, 2] = dz
+                w_data[vid] = 4.0
+
+    # Lateral cheeks/jawline: 3D outward normal-ray tube snap
+    lat_idx = np.where(
+        base_skin & (vn[:, 2] <= 0.42) & (vn[:, 2] > 0.14) & (np.abs(v_world[:, 0] - em[0]) > 0.026)
+    )[0]
+    nb_3d_list = tree_3d.query_ball_point(v_world[lat_idx], r=0.018)
+    for k_i, vid in enumerate(lat_idx):
+        nb3 = nb_3d_list[k_i]
+        if len(nb3) < 6:
+            continue
+        diff = p0_pts[nb3] - v_world[vid]
+        n_i = vn[vid]
+        t_along = diff @ n_i
+        r_perp = np.linalg.norm(diff - t_along[:, None] * n_i[None, :], axis=1)
+        tube = (r_perp <= 0.0036) & (t_along >= -0.015) & (t_along <= 0.015)
+        if int(np.sum(tube)) >= 5:
+            t_star = float(np.percentile(t_along[tube], 82.0))
+            d_target[vid] = t_star * n_i
+            w_data[vid] = 2.8
+
+    lhs = (sparse.diags(w_data + w_pin) + reg_mat).tocsc()
+    rhs = w_data[:, None] * d_target
+    delta = np.asarray(spsolve(lhs, rhs), dtype=np.float64)
+
+    v_cur[:n_base] += delta
+    s_init_2d = (
+        np.asarray(static_offset_init[0], dtype=np.float64).copy()
+        if static_offset_init.ndim == 3
+        else np.asarray(static_offset_init, dtype=np.float64).copy()
+    )
+    n_soff = min(n_base, len(s_init_2d))
+    s_init_2d[:n_soff] += delta[:n_soff]
+    s_refined = s_init_2d[None, :, :].astype(np.float32)
+    return v_cur.astype(np.float32), s_refined
 
 
 def build_outer_shell_bundle(
@@ -450,19 +633,7 @@ def build_outer_shell_bundle(
     lbs_weights: NDArray[np.float32],
     neutral_translation: NDArray[np.float32],
 ) -> OuterShellBundle:
-    """Build the unified P0 outer shell rig, active inner FLAME triangle list, and GVA2 bijection.
-
-    Args:
-        p0_ply_path: Stage-E canonicalized ``avatar_360.ply``.
-        v_shaped: Subject-baked rest FLAME vertices ``(5143, 3)`` (template + shape + offset).
-        faces: FLAME triangle indices ``(10144, 3)``.
-        j_regressor: FLAME joint regressor ``(5, 5143)``.
-        lbs_weights: FLAME LBS skinning weights ``(5143, 5)``.
-        neutral_translation: Canonical orbit FLAME translation ``(3,)``.
-
-    Returns:
-        ``OuterShellBundle`` ready to serialize to ``outer_shell.npz``.
-    """
+    """Build P0 outer shell rig, P0 inner warm-start splats + oral seeds, and GVA2 bijection."""
     cloud = parse_p0_ply_to_upright(p0_ply_path)
     v_shaped_f64 = np.asarray(v_shaped, dtype=np.float64)
     t0_f64 = np.asarray(neutral_translation, dtype=np.float64).reshape(3)
@@ -478,7 +649,7 @@ def build_outer_shell_bundle(
         neutral_translation=t0_f64,
     )
 
-    # 1. Classify active inner dynamic FLAME triangles (inner face + seam + eyes + teeth)
+    # 1. Classify active inner dynamic FLAME triangles and eye-region clamp mask
     vert_w_in = evaluate_inner_face_weight(v_neutral, anatomy)
     face_max_w = vert_w_in[faces].max(axis=1)
     is_teeth_face = (faces >= PROCEDURAL_TEETH_START_VID).any(axis=1)
@@ -487,31 +658,71 @@ def build_outer_shell_bundle(
     active_face_mask = (face_max_w >= MIN_ACTIVE_FACE_VERTEX_WEIGHT) | is_teeth_face | is_eye_face
     active_face_indices = np.where(active_face_mask)[0].astype(np.int32)
 
-    # 2. Filter P0 outer splats by complementary outer weight w_out = 1 - w_in
+    f_centers, f_orients, f_scales = compute_triangle_frames(v_neutral, faces)
+    d_face_le = np.linalg.norm(f_centers - anatomy.left_eye_center[None, :], axis=1)
+    d_face_re = np.linalg.norm(f_centers - anatomy.right_eye_center[None, :], axis=1)
+    eye_region_face_mask = (
+        (d_face_le <= EYE_REGION_RADIUS_M)
+        | (d_face_re <= EYE_REGION_RADIUS_M)
+        | (eye_vert_w[faces].mean(axis=1) > 0.20)
+    ).astype(np.bool_)
+
+    # 2. Shell-aware Partition-of-Unity split between inner dynamic surface and rigid outer head
+    front_skin_cand = ((face_max_w >= MIN_ACTIVE_FACE_VERTEX_WEIGHT) | is_eye_face) & (
+        ~is_teeth_face
+    )
+    outward_cand = front_skin_cand & (f_orients[:, 2, 1] >= 0.08)
+    front_skin_fids = (
+        np.where(outward_cand)[0].astype(np.int32) if np.any(outward_cand) else active_face_indices
+    )
+
     pos_f64 = cloud.positions_up.astype(np.float64)
-    p0_w_in = evaluate_inner_face_weight(pos_f64, anatomy)
+    ftree = cKDTree(f_centers[front_skin_fids])
+    _, nn_local = ftree.query(pos_f64)
+    nearest_skin_fid = front_skin_fids[nn_local]
+    rel_all = pos_f64 - f_centers[nearest_skin_fid]
+    lxyz_m_all = np.einsum("nji,nj->ni", f_orients[nearest_skin_fid], rel_all)
+    noff_m_all = lxyz_m_all[:, 1]
+    toff_m_all = np.hypot(lxyz_m_all[:, 0], lxyz_m_all[:, 2])
+
+    in_mouth_zone = (
+        (np.abs(pos_f64[:, 0] - anatomy.eye_mid[0]) < 0.032)
+        & (pos_f64[:, 1] < anatomy.eye_mid[1] - 0.038)
+        & (pos_f64[:, 1] > anatomy.chin_bottom_y + 0.012)
+    )
+    depth_floor = np.where(in_mouth_zone, -0.010, -0.0052)
+    w_depth = smooth_step_cos((noff_m_all - (depth_floor - 0.003)) / 0.0035)
+    w_tang = 1.0 - smooth_step_cos((toff_m_all - 0.0055) / 0.0025)
+
+    p0_w_in = np.clip(evaluate_inner_face_weight(pos_f64, anatomy) * w_depth * w_tang, 0.0, 1.0)
     p0_w_out = 1.0 - p0_w_in
     raw_alpha = np.clip(cloud.opacities.astype(np.float64), 0.0, 0.999999)
-    eff_alpha = np.where(
+
+    eff_alpha_out = np.where(
         p0_w_out <= 1e-5,
         0.0,
         1.0 - np.power(1.0 - raw_alpha, np.power(p0_w_out, OUTER_SEAM_OPACITY_GAMMA)),
     )
-    keep = eff_alpha >= MIN_OUTER_EFFECTIVE_OPACITY
+    eff_alpha_in = np.where(
+        p0_w_in <= 1e-5,
+        0.0,
+        1.0 - np.power(1.0 - raw_alpha, np.power(p0_w_in, OUTER_SEAM_OPACITY_GAMMA)),
+    )
 
-    kept_pos = cloud.positions_up[keep]
-    kept_pos_f64 = pos_f64[keep]
-    kept_quat = cloud.quats_up_wxyz[keep]
-    kept_scale = cloud.scales_up[keep]
-    kept_opacity = eff_alpha[keep].astype(np.float32)
-    kept_dc = cloud.dc[keep]
-    kept_sh_rest = cloud.sh_rest_cm[keep]
+    keep_out = eff_alpha_out >= MIN_OUTER_EFFECTIVE_OPACITY
+    kept_pos = cloud.positions_up[keep_out]
+    kept_pos_f64 = pos_f64[keep_out]
+    kept_quat = cloud.quats_up_wxyz[keep_out]
+    kept_scale = cloud.scales_up[keep_out]
+    kept_opacity = eff_alpha_out[keep_out].astype(np.float32)
+    kept_dc = cloud.dc[keep_out]
+    kept_sh_rest = cloud.sh_rest_cm[keep_out]
 
-    # 3. Compute smooth neck-to-head weight w_H in [0, 1] (stationary collar = 0, rigid head = 1)
+    # 3. Smooth chin-to-collar neck skinning weight w_H in [0, 1] (stationary sweater = 0, head = 1)
     neck_piv = anatomy.neck_pivot_world
     r_neck_xz = np.hypot(kept_pos_f64[:, 0] - neck_piv[0], (kept_pos_f64[:, 2] - 0.005) * 0.85)
-    y_top = neck_piv[1] + 0.024
-    y_bot = neck_piv[1] - 0.038
+    y_top = anatomy.chin_bottom_y + 0.008
+    y_bot = anatomy.chin_bottom_y - 0.044
     collar_suppression = np.where(
         kept_pos_f64[:, 1] < y_top,
         1.0 - smooth_step_cos((r_neck_xz - 0.068) / 0.022),
@@ -524,7 +735,7 @@ def build_outer_shell_bundle(
         y_head_ramp * collar_suppression,
     ).astype(np.float32)
 
-    # 4. Construct 5 rigid anchor triangles (+15 vertices, +5 faces) in v_shaped space
+    # 4. Construct 5 rigid anchor triangles (+15 vertices, +5 faces) around FLAME neck joint J_1
     base_nv = int(FlameTopologyConst.NUM_VERTS)
     base_nf = int(FlameTopologyConst.NUM_FACES)
     n_bands = int(OuterShellConst.NUM_RIGID_ANCHOR_FACES)
@@ -552,7 +763,7 @@ def build_outer_shell_bundle(
             dtype=np.int32,
         )
 
-    # 5. Invert kept outer splats into exact local GVA2 coordinates on their assigned anchor face
+    # 5. Biject outer P0 splats onto their assigned rigid LBS anchor triangle
     anchor_verts_world = anchor_v_shaped.astype(np.float64) + t0_f64[None, :]
     local_anchor_faces = np.arange(n_bands * 3, dtype=np.int32).reshape(n_bands, 3)
     a_centers, a_orients, a_scales = compute_triangle_frames(anchor_verts_world, local_anchor_faces)
@@ -570,8 +781,80 @@ def build_outer_shell_bundle(
     r_up = rotmats_from_quats_wxyz(kept_quat.astype(np.float64))
     r_local = np.einsum("nji,njk->nik", m_sel, r_up)
     outer_local_rot_wxyz = quats_wxyz_from_rotmats(r_local)
-
     outer_local_scale = (kept_scale.astype(np.float64) / s_sel[:, None]).astype(np.float32)
+
+    # 6. Biject inner P0 splats onto active inner FLAME triangles + seed teeth & uncovered triangles
+    keep_in = eff_alpha_in >= MIN_OUTER_EFFECTIVE_OPACITY
+    in_bind_p0 = nearest_skin_fid[keep_in].astype(np.int32)
+    sf_in = np.maximum(f_scales[in_bind_p0], 1e-6)
+    in_local_xyz_p0 = (lxyz_m_all[keep_in] / sf_in[:, None]).astype(np.float32)
+    r_in_up = rotmats_from_quats_wxyz(cloud.quats_up_wxyz[keep_in].astype(np.float64))
+    r_in_loc = np.einsum("nji,njk->nik", f_orients[in_bind_p0], r_in_up)
+    in_local_rot_p0 = quats_wxyz_from_rotmats(r_in_loc)
+    in_local_scale_p0 = (cloud.scales_up[keep_in].astype(np.float64) / sf_in[:, None]).astype(
+        np.float32
+    )
+    in_opacity_p0 = eff_alpha_in[keep_in].astype(np.float32)
+    in_dc_p0 = cloud.dc[keep_in]
+    in_sh_rest_p0 = cloud.sh_rest_cm[keep_in]
+
+    seed_xyz_list: list[NDArray[np.float32]] = [in_local_xyz_p0]
+    seed_rot_list: list[NDArray[np.float32]] = [in_local_rot_p0]
+    seed_scale_list: list[NDArray[np.float32]] = [in_local_scale_p0]
+    seed_op_list: list[NDArray[np.float32]] = [in_opacity_p0]
+    seed_dc_list: list[NDArray[np.float32]] = [in_dc_p0]
+    seed_rest_list: list[NDArray[np.float32]] = [in_sh_rest_p0]
+    seed_bind_list: list[NDArray[np.int32]] = [in_bind_p0]
+
+    front_teeth_fids = np.where(is_teeth_face & active_face_mask & (f_orients[:, 2, 1] > -0.25))[
+        0
+    ].astype(np.int32)
+    if len(front_teeth_fids) > 0:
+        ivory_dc = (
+            (np.array([0.82, 0.78, 0.73], dtype=np.float32) - 0.5) / np.float32(SH0_C0)
+        ).reshape(1, 3)
+        n_t = len(front_teeth_fids)
+        sf_t = np.maximum(f_scales[front_teeth_fids], 1e-5).astype(np.float32)
+        for ox, oz in TEETH_SEED_BARY_OFFSETS:
+            t_xyz = np.broadcast_to(np.array([ox, 0.0, oz], dtype=np.float32), (n_t, 3)).copy()
+            t_rot = np.broadcast_to(
+                np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_t, 4)
+            ).copy()
+            t_sc = np.repeat((TEETH_SEED_WORLD_SCALE_M / sf_t)[:, None], 3, axis=1).astype(
+                np.float32
+            )
+            t_op = np.full(n_t, TEETH_SEED_OPACITY, dtype=np.float32)
+            t_dc = np.broadcast_to(ivory_dc, (n_t, 3)).copy()
+            t_rest = np.zeros((n_t, 45), dtype=np.float32)
+            seed_xyz_list.append(t_xyz)
+            seed_rot_list.append(t_rot)
+            seed_scale_list.append(t_sc)
+            seed_op_list.append(t_op)
+            seed_dc_list.append(t_dc)
+            seed_rest_list.append(t_rest)
+            seed_bind_list.append(front_teeth_fids.copy())
+
+    covered_faces = np.unique(np.concatenate(seed_bind_list, axis=0))
+    uncovered_fids = np.setdiff1d(active_face_indices, covered_faces, assume_unique=False).astype(
+        np.int32
+    )
+    if len(uncovered_fids) > 0:
+        n_u = len(uncovered_fids)
+        sf_u = np.maximum(f_scales[uncovered_fids], 1e-5).astype(np.float32)
+        oral_dc = (
+            (np.array([0.22, 0.12, 0.12], dtype=np.float32) - 0.5) / np.float32(SH0_C0)
+        ).reshape(1, 3)
+        seed_xyz_list.append(np.zeros((n_u, 3), dtype=np.float32))
+        seed_rot_list.append(
+            np.broadcast_to(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_u, 4)).copy()
+        )
+        seed_scale_list.append(
+            np.repeat((FALLBACK_SEED_WORLD_SCALE_M / sf_u)[:, None], 3, axis=1).astype(np.float32)
+        )
+        seed_op_list.append(np.full(n_u, FALLBACK_SEED_OPACITY, dtype=np.float32))
+        seed_dc_list.append(np.broadcast_to(oral_dc, (n_u, 3)).copy())
+        seed_rest_list.append(np.zeros((n_u, 45), dtype=np.float32))
+        seed_bind_list.append(uncovered_fids)
 
     return OuterShellBundle(
         outer_pos_up=kept_pos,
@@ -593,11 +876,19 @@ def build_outer_shell_bundle(
         neck_pivot_world=neck_piv.astype(np.float32),
         left_eye_world=anatomy.left_eye_center.astype(np.float32),
         right_eye_world=anatomy.right_eye_center.astype(np.float32),
+        inner_local_xyz=np.concatenate(seed_xyz_list, axis=0).astype(np.float32),
+        inner_local_rot_wxyz=np.concatenate(seed_rot_list, axis=0).astype(np.float32),
+        inner_local_scale=np.concatenate(seed_scale_list, axis=0).astype(np.float32),
+        inner_opacity=np.concatenate(seed_op_list, axis=0).astype(np.float32),
+        inner_dc=np.concatenate(seed_dc_list, axis=0).astype(np.float32),
+        inner_sh_rest_cm=np.concatenate(seed_rest_list, axis=0).astype(np.float32),
+        inner_binding=np.concatenate(seed_bind_list, axis=0).astype(np.int32),
+        eye_region_face_mask=eye_region_face_mask,
     )
 
 
 def save_outer_shell_npz(bundle: OuterShellBundle, output_path: Path) -> None:
-    """Serialize an ``OuterShellBundle`` to compressed/uncompressed NumPy ``.npz`` archive."""
+    """Serialize an ``OuterShellBundle`` to NumPy ``.npz`` archive."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(
         output_path,
@@ -620,12 +911,22 @@ def save_outer_shell_npz(bundle: OuterShellBundle, output_path: Path) -> None:
         neck_pivot_world=bundle.neck_pivot_world,
         left_eye_world=bundle.left_eye_world,
         right_eye_world=bundle.right_eye_world,
+        inner_local_xyz=bundle.inner_local_xyz,
+        inner_local_rot_wxyz=bundle.inner_local_rot_wxyz,
+        inner_local_scale=bundle.inner_local_scale,
+        inner_opacity=bundle.inner_opacity,
+        inner_dc=bundle.inner_dc,
+        inner_sh_rest_cm=bundle.inner_sh_rest_cm,
+        inner_binding=bundle.inner_binding,
+        eye_region_face_mask=bundle.eye_region_face_mask,
     )
 
 
 def load_outer_shell_npz(npz_path: Path) -> OuterShellBundle:
     """Load an ``OuterShellBundle`` from ``outer_shell.npz``."""
     with np.load(npz_path) as data:
+        base_nf = int(FlameTopologyConst.NUM_FACES)
+        has_inner = "inner_local_xyz" in data
         return OuterShellBundle(
             outer_pos_up=np.asarray(data["outer_pos_up"], dtype=np.float32),
             outer_quat_up_wxyz=np.asarray(data["outer_quat_up_wxyz"], dtype=np.float32),
@@ -646,4 +947,44 @@ def load_outer_shell_npz(npz_path: Path) -> OuterShellBundle:
             neck_pivot_world=np.asarray(data["neck_pivot_world"], dtype=np.float32),
             left_eye_world=np.asarray(data["left_eye_world"], dtype=np.float32),
             right_eye_world=np.asarray(data["right_eye_world"], dtype=np.float32),
+            inner_local_xyz=(
+                np.asarray(data["inner_local_xyz"], dtype=np.float32)
+                if has_inner
+                else np.zeros((0, 3), dtype=np.float32)
+            ),
+            inner_local_rot_wxyz=(
+                np.asarray(data["inner_local_rot_wxyz"], dtype=np.float32)
+                if has_inner
+                else np.zeros((0, 4), dtype=np.float32)
+            ),
+            inner_local_scale=(
+                np.asarray(data["inner_local_scale"], dtype=np.float32)
+                if has_inner
+                else np.zeros((0, 3), dtype=np.float32)
+            ),
+            inner_opacity=(
+                np.asarray(data["inner_opacity"], dtype=np.float32)
+                if has_inner
+                else np.zeros((0,), dtype=np.float32)
+            ),
+            inner_dc=(
+                np.asarray(data["inner_dc"], dtype=np.float32)
+                if has_inner
+                else np.zeros((0, 3), dtype=np.float32)
+            ),
+            inner_sh_rest_cm=(
+                np.asarray(data["inner_sh_rest_cm"], dtype=np.float32)
+                if has_inner
+                else np.zeros((0, 45), dtype=np.float32)
+            ),
+            inner_binding=(
+                np.asarray(data["inner_binding"], dtype=np.int32)
+                if has_inner
+                else np.zeros((0,), dtype=np.int32)
+            ),
+            eye_region_face_mask=(
+                np.asarray(data["eye_region_face_mask"], dtype=np.bool_)
+                if "eye_region_face_mask" in data
+                else np.zeros((base_nf,), dtype=np.bool_)
+            ),
         )

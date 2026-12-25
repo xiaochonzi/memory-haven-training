@@ -65,9 +65,9 @@ def run_gaussian_avatars_training(
         raise FileNotFoundError(msg)
 
     paths.gv_out_dir.mkdir(parents=True, exist_ok=True)
-    densify_from = min(1500, max(500, cfg.iterations // 20))
-    densify_until = max(densify_from + 1000, int(cfg.iterations * 0.8))
-    opacity_reset = max(3000, min(6000, cfg.iterations // 5))
+    densify_from = min(600, max(300, cfg.iterations // 25))
+    densify_until = max(densify_from + 1000, int(cfg.iterations * 0.72))
+    opacity_reset = max(3000, min(6000, cfg.iterations // 3))
     cmd = [
         sys.executable,
         "train.py",
@@ -78,8 +78,18 @@ def run_gaussian_avatars_training(
         "--bind_to_mesh",
         "--iterations",
         str(cfg.iterations),
+        "--position_lr_init",
+        "0.00006",
+        "--position_lr_final",
+        "0.0000016",
         "--position_lr_max_steps",
         str(cfg.iterations),
+        "--feature_lr",
+        "0.0012",
+        "--scaling_lr",
+        "0.0025",
+        "--rotation_lr",
+        "0.0006",
         "--densify_from_iter",
         str(densify_from),
         "--densify_until_iter",
@@ -89,13 +99,13 @@ def run_gaussian_avatars_training(
         "--opacity_reset_interval",
         str(opacity_reset),
         "--densify_grad_threshold",
-        "0.00018",
+        "0.00016",
         "--metric_scale",
         "--threshold_scale",
-        "0.0038",
+        "0.0026",
         "--metric_xyz",
         "--threshold_xyz",
-        "0.008",
+        "0.0040",
         "--interval",
         str(cfg.save_interval),
         "-r",

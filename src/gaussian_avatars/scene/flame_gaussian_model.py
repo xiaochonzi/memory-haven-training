@@ -9,6 +9,7 @@
 from pathlib import Path
 import numpy as np
 import torch
+from torch import nn
 # from vht.model.flame import FlameHead
 from flame_model.flame import FlameHead
 
@@ -34,42 +35,133 @@ class FlameGaussianModel(GaussianModel):
         ).cuda()
         self.flame_param = None
         self.flame_param_orig = None
+        self.is_warm_started = False
+        self.eye_region_face_mask = None
 
         # binding is initialized once the mesh topology is known
         if self.binding is None:
             self.binding = torch.arange(len(self.flame_model.faces)).cuda()
             self.binding_counter = torch.ones(len(self.flame_model.faces), dtype=torch.int32).cuda()
 
-    def set_active_faces(self, active_face_indices):
+    def set_active_faces(self, active_face_indices, eye_region_face_mask=None):
         total_faces = len(self.flame_model.faces)
         active_t = torch.as_tensor(active_face_indices, dtype=torch.long, device="cuda")
         self.binding = active_t
         self.binding_counter = torch.zeros(total_faces, dtype=torch.int32, device="cuda")
         self.binding_counter[active_t] = 1
+        if eye_region_face_mask is not None:
+            self.eye_region_face_mask = torch.as_tensor(
+                eye_region_face_mask, dtype=torch.bool, device="cuda"
+            )
+
+    def warm_start_from_outer_shell_npz(self, npz_path: str, spatial_lr_scale: float):
+        self.spatial_lr_scale = spatial_lr_scale
+        total_faces = len(self.flame_model.faces)
+        with np.load(npz_path) as data:
+            inner_xyz = np.asarray(data["inner_local_xyz"], dtype=np.float32)
+            inner_rot = np.asarray(data["inner_local_rot_wxyz"], dtype=np.float32)
+            inner_scale = np.asarray(data["inner_local_scale"], dtype=np.float32)
+            inner_opacity = np.asarray(data["inner_opacity"], dtype=np.float32)
+            inner_dc = np.asarray(data["inner_dc"], dtype=np.float32)
+            inner_rest_cm = np.asarray(data["inner_sh_rest_cm"], dtype=np.float32)
+            inner_bind = np.asarray(data["inner_binding"], dtype=np.int64)
+            if "eye_region_face_mask" in data:
+                self.eye_region_face_mask = torch.from_numpy(
+                    np.asarray(data["eye_region_face_mask"], dtype=np.bool_)
+                ).to(dtype=torch.bool, device="cuda")
+
+        n_pts = int(inner_xyz.shape[0])
+        binding_t = torch.from_numpy(inner_bind).to(dtype=torch.long, device="cuda")
+        self.binding = binding_t
+        self.binding_counter = torch.bincount(binding_t, minlength=total_faces).to(
+            dtype=torch.int32, device="cuda"
+        )
+
+        dc_t = torch.from_numpy(inner_dc).float().cuda().unsqueeze(1).contiguous()
+        n_sh_rest = (self.max_sh_degree + 1) ** 2 - 1
+        rest_3_15 = inner_rest_cm.reshape(n_pts, 3, 15).transpose(0, 2, 1)
+        rest_full = np.zeros((n_pts, n_sh_rest, 3), dtype=np.float32)
+        copy_k = min(n_sh_rest, 15)
+        rest_full[:, :copy_k, :] = rest_3_15[:, :copy_k, :]
+
+        scales_t = torch.log(torch.from_numpy(inner_scale).float().cuda().clamp_min(1e-6))
+        rots_t = torch.nn.functional.normalize(
+            torch.from_numpy(inner_rot).float().cuda(), dim=1
+        )
+        op_clamped = (
+            torch.from_numpy(inner_opacity).float().cuda().unsqueeze(1).clamp(1e-4, 0.9999)
+        )
+        op_raw = self.inverse_opacity_activation(op_clamped)
+
+        self._xyz = nn.Parameter(torch.from_numpy(inner_xyz).float().cuda().requires_grad_(True))
+        self._features_dc = nn.Parameter(dc_t.requires_grad_(True))
+        self._features_rest = nn.Parameter(
+            torch.from_numpy(rest_full).float().cuda().contiguous().requires_grad_(True)
+        )
+        self._scaling = nn.Parameter(scales_t.requires_grad_(True))
+        self._rotation = nn.Parameter(rots_t.requires_grad_(True))
+        self._opacity = nn.Parameter(op_raw.requires_grad_(True))
+        self.max_radii2D = torch.zeros((n_pts,), device="cuda")
+        self.active_sh_degree = self.max_sh_degree
+        self.is_warm_started = True
+        self.select_mesh_by_timestep(0)
+        print(
+            f"[OuterShell] Warm-started {n_pts} inner FLAME Gaussians from P0 + oral seeds "
+            f"(SH degree {self.active_sh_degree})"
+        )
 
     def apply_metric_safety_clamps(
         self,
         min_world_scale=0.00012,
-        max_world_scale=0.0055,
-        max_anisotropy=4.5,
-        max_metric_offset=0.014,
+        max_skin_world_scale=0.0030,
+        max_eye_world_scale=0.0022,
+        max_anisotropy=4.2,
+        max_eye_outward_normal=0.0014,
+        max_skin_outward_normal=0.0045,
+        min_eye_inward_normal=-0.0040,
+        min_skin_inward_normal=-0.0110,
+        max_eye_tangential=0.0040,
+        max_skin_tangential=0.0075,
     ):
-        if self.binding is None or self.face_scaling is None or self._scaling.numel() == 0:
+        if self.binding is None or self._scaling.numel() == 0:
             return
+        if self.face_scaling is None:
+            self.select_mesh_by_timestep(0)
         with torch.no_grad():
-            sf = self.face_scaling[self.binding].clamp_min(1e-5)
-            min_log_s = torch.log(min_world_scale / sf)
-            max_log_s = torch.log(max_world_scale / sf)
+            sf_col = self.face_scaling[self.binding].reshape(-1, 1).clamp_min(1e-5)
+            if (
+                self.eye_region_face_mask is not None
+                and self.eye_region_face_mask.numel() > 0
+            ):
+                is_eye = self.eye_region_face_mask[self.binding]
+            else:
+                is_eye = torch.zeros(
+                    (self.binding.shape[0],), dtype=torch.bool, device=sf_col.device
+                )
+
+            max_ws = torch.where(is_eye, max_eye_world_scale, max_skin_world_scale).unsqueeze(1)
+            min_log_s = torch.log(min_world_scale / sf_col)
+            max_log_s = torch.log(max_ws / sf_col)
             self._scaling.data.clamp_(min=min_log_s, max=max_log_s)
             max_axis = self._scaling.data.max(dim=1, keepdim=True).values
             self._scaling.data.clamp_min_(max_axis - float(np.log(max_anisotropy)))
 
-            metric_xyz = self._xyz.data * sf
-            norms = metric_xyz.norm(dim=1, keepdim=True).clamp_min(1e-8)
-            exceed = norms > max_metric_offset
-            if exceed.any():
-                scale_down = torch.where(exceed, max_metric_offset / norms, torch.ones_like(norms))
-                self._xyz.data.mul_(scale_down)
+            metric_xyz = self._xyz.data * sf_col
+            max_out_n = torch.where(is_eye, max_eye_outward_normal, max_skin_outward_normal)
+            min_in_n = torch.where(is_eye, min_eye_inward_normal, min_skin_inward_normal)
+            metric_xyz[:, 1] = torch.minimum(
+                torch.maximum(metric_xyz[:, 1], min_in_n), max_out_n
+            )
+
+            tang = torch.hypot(metric_xyz[:, 0], metric_xyz[:, 2]).clamp_min(1e-8)
+            max_tang = torch.where(is_eye, max_eye_tangential, max_skin_tangential)
+            over_t = tang > max_tang
+            if over_t.any():
+                t_scale = torch.where(over_t, max_tang / tang, torch.ones_like(tang))
+                metric_xyz[:, 0].mul_(t_scale)
+                metric_xyz[:, 2].mul_(t_scale)
+
+            self._xyz.data.copy_(metric_xyz / sf_col)
 
     def load_meshes(self, train_meshes, test_meshes, tgt_train_meshes, tgt_test_meshes):
         if self.flame_param is None:

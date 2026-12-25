@@ -45,26 +45,31 @@ class CameraDataset(torch.utils.data.Dataset):
             else:
                 image = camera.image
 
-            im_data = np.array(image.convert("RGBA"))
-            norm_data = im_data / 255.0
-            arr = norm_data[:,:,:3] * norm_data[:, :, 3:4] + camera.bg * (1 - norm_data[:, :, 3:4])
-            image = Image.fromarray(np.array(arr*255.0, dtype=np.uint8), "RGB")
+            target_wh = (camera.image_width, camera.image_height)
+            if image.mode == "RGB":
+                if image.size != target_wh:
+                    image = image.resize(target_wh, Image.Resampling.BILINEAR)
+                rgb_u8 = np.asarray(image, dtype=np.uint8)
+                camera.original_image = (
+                    torch.from_numpy(rgb_u8).permute(2, 0, 1).float().div_(255.0)
+                )
+            else:
+                im_data = np.array(image.convert("RGBA"))
+                norm_data = im_data / 255.0
+                arr = norm_data[:, :, :3] * norm_data[:, :, 3:4] + camera.bg * (
+                    1 - norm_data[:, :, 3:4]
+                )
+                pil_rgb = Image.fromarray(np.array(arr * 255.0, dtype=np.uint8), "RGB")
+                camera.original_image = PILtoTorch(pil_rgb, target_wh)[:3, ...].clamp(0.0, 1.0)
 
-            # ---- from loadCam() and Camera.__init__() ----
-            resized_image_rgb = PILtoTorch(image, (camera.image_width, camera.image_height))
-
-            image = resized_image_rgb[:3, ...]
-
-            if resized_image_rgb.shape[1] == 4:
-                gt_alpha_mask = resized_image_rgb[3:4, ...]
-                image *= gt_alpha_mask
-            
-            camera.original_image = image.clamp(0.0, 1.0)
             if getattr(camera, "mask_path", None) is not None and os.path.isfile(camera.mask_path):
                 mask_pil = Image.open(camera.mask_path).convert("L")
-                camera.gt_alpha_mask = PILtoTorch(
-                    mask_pil, (camera.image_width, camera.image_height)
-                )[:1, ...].clamp(0.0, 1.0)
+                if mask_pil.size != target_wh:
+                    mask_pil = mask_pil.resize(target_wh, Image.Resampling.BILINEAR)
+                mask_u8 = np.asarray(mask_pil, dtype=np.uint8)
+                camera.gt_alpha_mask = (
+                    torch.from_numpy(mask_u8).unsqueeze(0).float().div_(255.0)
+                )
             return camera
         elif isinstance(idx, slice):
             return CameraDataset(self.cameras[idx])
@@ -141,16 +146,20 @@ class Scene:
             self.test_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.test_cameras, resolution_scale, args)
         
         # process meshes
+        warm_start_npz = None
         if gaussians.binding != None:
             self.gaussians.load_meshes(scene_info.train_meshes, scene_info.test_meshes, 
                                        scene_info.tgt_train_meshes, scene_info.tgt_test_meshes)
             outer_npz = os.path.join(args.source_path, "outer_shell.npz")
             if not self.loaded_iter and os.path.isfile(outer_npz) and hasattr(self.gaussians, "set_active_faces"):
                 with np.load(outer_npz) as outer_data:
-                    if "active_face_indices" in outer_data:
+                    eye_mask = outer_data["eye_region_face_mask"] if "eye_region_face_mask" in outer_data else None
+                    if "inner_local_xyz" in outer_data and len(outer_data["inner_local_xyz"]) > 0:
+                        warm_start_npz = outer_npz
+                    elif "active_face_indices" in outer_data:
                         active_idx = outer_data["active_face_indices"]
                         print(f"[OuterShell] Restricting trainable FLAME faces to {len(active_idx)} inner-face triangles")
-                        self.gaussians.set_active_faces(active_idx)
+                        self.gaussians.set_active_faces(active_idx, eye_region_face_mask=eye_mask)
         
         # create gaussians
         if self.loaded_iter:
@@ -161,6 +170,15 @@ class Scene:
                             "point_cloud.ply"),
                 has_target=args.target_path != "",
             )
+            outer_npz = os.path.join(args.source_path, "outer_shell.npz")
+            if os.path.isfile(outer_npz) and hasattr(self.gaussians, "eye_region_face_mask"):
+                with np.load(outer_npz) as outer_data:
+                    if "eye_region_face_mask" in outer_data:
+                        self.gaussians.eye_region_face_mask = torch.from_numpy(
+                            np.asarray(outer_data["eye_region_face_mask"], dtype=np.bool_)
+                        ).to(dtype=torch.bool, device="cuda")
+        elif warm_start_npz is not None and hasattr(self.gaussians, "warm_start_from_outer_shell_npz"):
+            self.gaussians.warm_start_from_outer_shell_npz(warm_start_npz, self.cameras_extent)
         else:
             self.gaussians.create_from_pcd(scene_info.point_cloud, self.cameras_extent)
 

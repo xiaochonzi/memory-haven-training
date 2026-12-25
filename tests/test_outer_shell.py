@@ -144,6 +144,11 @@ def test_outer_shell_triangle_bijection_recovers_exact_world_splats(tmp_path: Pa
     np.testing.assert_allclose(recon_scale, reloaded.outer_scale_up, atol=1e-6)
     np.testing.assert_allclose(r_world_recon, r_world_orig, atol=1e-5)
 
+    # Every active inner FLAME triangle must be covered by >= 1 warm-start / seed Gaussian
+    covered = np.unique(reloaded.inner_binding)
+    assert np.all(np.isin(reloaded.active_face_indices, covered))
+    assert reloaded.eye_region_face_mask.shape == (nf,)
+
 
 def test_colmap_to_upright_sh_parity_matches_shader_polynomials() -> None:
     """Verify all 15 SH1..SH3 basis polynomials match under (x_c, y_c, z_c) = (x, -y, -z)."""
