@@ -13,6 +13,7 @@ from p1_training.merge import merge_orbit_and_dynamic_takes
 from p1_training.paths import (
     DEFAULT_FACE_DYNAMIC_DIR,
     DEFAULT_ORBIT_DIR,
+    DEFAULT_OUTER_PLY_PATH,
     DEFAULT_WEB_FLAME_DIR,
     DEFAULT_WORK_DIR,
     build_pipeline_paths,
@@ -58,6 +59,17 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=DEFAULT_WEB_FLAME_DIR,
         help="Destination directory for avatar-360-web FLAME binary exports.",
+    )
+    parser.add_argument(
+        "--outer-ply",
+        type=Path,
+        default=None,
+        help=f"Optional Stage-E P0 avatar_360.ply path (auto-uses {DEFAULT_OUTER_PLY_PATH.name}).",
+    )
+    parser.add_argument(
+        "--no-outer-ply",
+        action="store_true",
+        help="Disable P0 360 outer-shell co-rasterization and export standalone FLAME Gaussians.",
     )
     parser.add_argument(
         "--takes",
@@ -117,12 +129,18 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the selected P1 training pipeline stage(s)."""
     args = _parse_args(argv)
+    outer_ply: Path | None = args.outer_ply
+    if not args.no_outer_ply and outer_ply is None and DEFAULT_OUTER_PLY_PATH.is_file():
+        outer_ply = DEFAULT_OUTER_PLY_PATH
     paths = build_pipeline_paths(
         orbit_dir=args.orbit_dir,
         face_dynamic_dir=args.face_dynamic_dir,
         work_dir=args.work_dir,
         web_out_dir=args.web_dir,
+        outer_ply_path=None if args.no_outer_ply else outer_ply,
     )
+    if args.no_outer_ply:
+        paths = paths.model_copy(update={"outer_ply_path": None})
     selected_stage = PipelineStage(args.stage)
 
     if selected_stage == PipelineStage.FETCH_ASSETS:

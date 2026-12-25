@@ -6,11 +6,12 @@ import struct
 
 import numpy as np
 
-from p1_training.enums import FlameTopologyConst, WebBinaryMagic
+from p1_training.enums import FlameTopologyConst, OuterShellConst, WebBinaryMagic
 from p1_training.export_web import (
     pack_drive_track_bytes,
     pack_flame_model_bytes,
     pack_gv_avatar_bytes,
+    stabilize_dynamic_drive_track,
 )
 from p1_training.paths import DEFAULT_WEB_FLAME_DIR
 
@@ -65,16 +66,22 @@ def test_live_web_flame_binaries_match_exporter_layout() -> None:
     magic = gv_bytes[:4]
     assert magic in (b"GVA1", b"GVA2")
     n_splats, nf, _ = struct.unpack("<3I", gv_bytes[4:16])
-    assert nf == int(FlameTopologyConst.NUM_FACES)
+    assert nf in (
+        int(FlameTopologyConst.NUM_FACES),
+        int(OuterShellConst.EXTENDED_NUM_FACES),
+    )
     per_splat_floats = 60 if magic == b"GVA2" else 24
     assert len(gv_bytes) == 16 + n_splats * per_splat_floats * 4
 
     fm_bytes = fm_path.read_bytes()
     assert fm_bytes[:4] == b"FLM1"
     nv, nf2, nj, nexpr, npose, _ = struct.unpack("<6I", fm_bytes[4:28])
-    assert (nv, nf2, nj, nexpr, npose) == (
+    assert nf2 == nf
+    assert nv in (
         int(FlameTopologyConst.NUM_VERTS),
-        int(FlameTopologyConst.NUM_FACES),
+        int(OuterShellConst.EXTENDED_NUM_VERTS),
+    )
+    assert (nj, nexpr, npose) == (
         int(FlameTopologyConst.NUM_JOINTS),
         int(FlameTopologyConst.NUM_EXPR_PARAMS),
         int(FlameTopologyConst.NUM_POSE_BASIS),
@@ -89,3 +96,17 @@ def test_live_web_flame_binaries_match_exporter_layout() -> None:
             t_count, stride = struct.unpack("<2I", raw[4:12])
             assert stride == int(FlameTopologyConst.DRIVE_STRIDE)
             assert len(raw) == 12 + t_count * stride * 4
+
+
+def test_stabilize_dynamic_drive_track_locks_translation_and_bounds_nod() -> None:
+    """Neck-pivot stabilization must zero global rotation, lock translation, and bound neck nod."""
+    rng = np.random.default_rng(123)
+    raw = rng.normal(scale=0.35, size=(40, int(FlameTopologyConst.DRIVE_STRIDE))).astype(np.float32)
+    t0 = np.array([-0.00015, 0.01487, 0.03864], dtype=np.float32)
+    stab = stabilize_dynamic_drive_track(raw, t0)
+
+    assert stab.shape == raw.shape
+    np.testing.assert_allclose(stab[:, 100:103], 0.0, atol=1e-7)
+    np.testing.assert_allclose(stab[:, 115:118], np.broadcast_to(t0, (40, 3)), atol=1e-6)
+    assert float(np.max(np.abs(stab[:, 103:106]))) <= 0.115 + 1e-6
+    assert float(np.max(np.abs(stab[:, 109:115]))) <= 0.10 + 1e-6

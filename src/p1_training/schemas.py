@@ -41,6 +41,10 @@ class P1PipelinePaths(BaseModel):
     web_out_dir: Path = Field(
         ..., description="Target web public/flame directory for binary exports."
     )
+    outer_ply_path: Path | None = Field(
+        default=None,
+        description="Optional Stage-E P0 avatar_360.ply for co-rasterized 360 outer shell.",
+    )
 
 
 class TakeTimestepRange(BaseModel):
@@ -56,6 +60,12 @@ class TakeTimestepRange(BaseModel):
     )
     alignment_translation: list[float] = Field(
         ..., min_length=3, max_length=3, description="Umeyama translation vector (meters)."
+    )
+    skin_rgb_gain: list[float] = Field(
+        default_factory=lambda: [1.0, 1.0, 1.0],
+        min_length=3,
+        max_length=3,
+        description="Per-channel RGB gain harmonizing dynamic take facial skin tone to orbit.",
     )
 
 
@@ -77,6 +87,16 @@ class MergeManifest(BaseModel):
     )
     takes: list[TakeTimestepRange] = Field(
         ..., description="Ordered list of merged dynamic takes with inclusive timestep ranges."
+    )
+    outer_shell_splats: int = Field(
+        default=0,
+        ge=0,
+        description="Count of P0 outer-shell Gaussians staged for co-rasterization (0 = disabled).",
+    )
+    active_inner_faces: int = Field(
+        default=int(FlameTopologyConst.NUM_FACES),
+        ge=1,
+        description="Count of trainable inner-face FLAME triangles.",
     )
 
 
@@ -155,6 +175,11 @@ class WebExportSummary(BaseModel):
     flame_model_path: Path = Field(..., description="Path to exported flame_model.bin (FLM1).")
     drive_track_paths: dict[str, Path] = Field(
         ..., description="Mapping from track label (neutral/take_XXXX) to exported DRV1 file."
+    )
+    outer_shell_splat_count: int = Field(
+        default=0,
+        ge=0,
+        description="Number of P0 outer-shell Gaussians fused into unified gv_avatar.bin.",
     )
     used_finetuned_params: bool = Field(
         ...,

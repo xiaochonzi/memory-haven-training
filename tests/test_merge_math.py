@@ -12,6 +12,7 @@ from p1_training.merge import (
     composite_over_white,
     compute_umeyama_similarity,
     convert_orbit_c2w_to_upright_world,
+    recenter_image_to_principal_point,
     resolve_orbit_to_upright_canonical_transform,
     transform_flame_pose_to_orbit,
 )
@@ -148,3 +149,22 @@ def test_resolve_orbit_to_upright_canonical_transform_recovers_yaw_and_translati
         np.diag([1.0, -1.0, -1.0, 1.0]),
         atol=1e-12,
     )
+
+
+def test_recenter_image_to_principal_point_shifts_feature_to_centered_ray() -> None:
+    """Feature at (cx + dx, cy + dy) must move to (W/2 + dx, H/2 + dy) after recentering."""
+    width, height = 100, 120
+    cx, cy = 47.0, 68.0
+    dx, dy = 10, -15
+    arr = np.zeros((height, width), dtype=np.uint8)
+    src_x = int(cx) + dx
+    src_y = int(cy) + dy
+    arr[src_y - 1 : src_y + 2, src_x - 1 : src_x + 2] = 255
+
+    recentered = np.asarray(
+        recenter_image_to_principal_point(Image.fromarray(arr, mode="L"), cx, cy, is_mask=True)
+    )
+    dst_x = width // 2 + dx
+    dst_y = height // 2 + dy
+    assert int(recentered[dst_y, dst_x]) >= 250
+    assert int(recentered[src_y, src_x]) == 0

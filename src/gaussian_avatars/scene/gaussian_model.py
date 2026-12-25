@@ -330,6 +330,11 @@ class GaussianModel:
             for idx, attr_name in enumerate(binding_names):
                 binding[:, idx] = np.asarray(plydata.elements[0][attr_name])
             self.binding = torch.tensor(binding, dtype=torch.int32, device="cuda").squeeze(-1)
+            if self.binding_counter is not None:
+                total_faces = int(self.binding_counter.shape[0])
+                self.binding_counter = torch.bincount(
+                    self.binding.long(), minlength=total_faces
+                ).to(dtype=torch.int32, device="cuda")
 
     def replace_tensor_to_optimizer(self, tensor, name):
         optimizable_tensors = {}
@@ -515,5 +520,7 @@ class GaussianModel:
         torch.cuda.empty_cache()
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
-        self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
+        n_inner = self._xyz.shape[0]
+        grad_slice = viewspace_point_tensor.grad[:n_inner]
+        self.xyz_gradient_accum[update_filter] += torch.norm(grad_slice[update_filter,:2], dim=-1, keepdim=True)
         self.denom[update_filter] += 1

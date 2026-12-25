@@ -9,34 +9,129 @@
 # For inquiries contact  george.drettakis@inria.fr
 #
 
+import math
 import os
-import torch
-from torch.utils.data import DataLoader
-import torch.nn.functional as F
-from random import randint
-from utils.loss_utils import l1_loss, ssim
-from gaussian_renderer import render, network_gui
-from mesh_renderer import NVDiffRenderer
+import random
 import sys
-from scene import Scene, GaussianModel, FlameGaussianModel
-from utils.general_utils import safe_state
 import uuid
-from tqdm import tqdm
-from utils.image_utils import psnr, error_map
-from lpipsPyTorch import lpips
 from argparse import ArgumentParser, Namespace
-from arguments import ModelParams, PipelineParams, OptimizationParams
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from arguments import ModelParams, OptimizationParams, PipelineParams
+from gaussian_renderer import OuterShellCoRasterState, network_gui, render
+from lpipsPyTorch import lpips
+from mesh_renderer import NVDiffRenderer
+from scene import CameraDataset, FlameGaussianModel, GaussianModel, Scene
+from utils.general_utils import safe_state
+from utils.image_utils import error_map, psnr
+from utils.loss_utils import l1_loss, ssim
+
 try:
     from torch.utils.tensorboard import SummaryWriter
+
     TENSORBOARD_FOUND = True
 except ImportError:
     TENSORBOARD_FOUND = False
 
-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
+ORBIT_SAMPLE_PROBABILITY = 0.45
+MAX_INNER_SPLATS = 115_000
+_COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_pixel_grid(height: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (height, width)
+    cached = _COORD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ys = torch.arange(height, dtype=torch.float32, device="cuda").view(1, height, 1)
+    xs = torch.arange(width, dtype=torch.float32, device="cuda").view(1, 1, width)
+    _COORD_CACHE[key] = (xs, ys)
+    return xs, ys
+
+
+def _scale_box(box, sx: float, sy: float, width: int, height: int):
+    x0 = max(0, min(width - 1, int(round(box[0] * sx))))
+    y0 = max(0, min(height - 1, int(round(box[1] * sy))))
+    x1 = max(x0 + 1, min(width, int(round(box[2] * sx))))
+    y1 = max(y0 + 1, min(height, int(round(box[3] * sy))))
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        return None
+    return x0, y0, x1, y1
+
+
+def _build_spatial_weight_map(viewpoint_cam, height: int, width: int) -> torch.Tensor:
+    roi_meta = getattr(viewpoint_cam, "roi_meta", None)
+    if not isinstance(roi_meta, dict):
+        return torch.ones((1, height, width), dtype=torch.float32, device="cuda")
+
+    sx = float(width) / max(1.0, float(getattr(viewpoint_cam, "orig_width", width)))
+    sy = float(height) / max(1.0, float(getattr(viewpoint_cam, "orig_height", height)))
+    xs, ys = _get_pixel_grid(height, width)
+    weight = torch.ones((1, height, width), dtype=torch.float32, device="cuda")
+
+    if not roi_meta.get("is_orbit", False) and "inner_ellipse" in roi_meta:
+        cx_e, cy_e, rx_e, ry_e = roi_meta["inner_ellipse"]
+        cx_s = float(cx_e) * sx
+        cy_s = float(cy_e) * sy
+        rx_s = max(12.0, float(rx_e) * sx)
+        ry_s = max(12.0, float(ry_e) * sy)
+        dx = ((xs - cx_s).abs() / rx_s).pow(2.6)
+        dy = ((ys - cy_s).abs() / ry_s).pow(2.6)
+        r_norm = (dx + dy).clamp_min(1e-12).pow(1.0 / 2.6)
+        t_fade = ((r_norm - 0.88) / 0.24).clamp(0.0, 1.0)
+        weight = 0.5 * (1.0 + torch.cos(math.pi * t_fade))
+
+    cutouts = roi_meta.get("eye_cutouts")
+    if isinstance(cutouts, list):
+        for item in cutouts:
+            if not isinstance(item, list) or len(item) != 4:
+                continue
+            eu = float(item[0]) * sx
+            ev = float(item[1]) * sy
+            ru = max(4.0, float(item[2]) * sx)
+            rv = max(3.0, float(item[3]) * sy)
+            de = torch.sqrt(((xs - eu) / ru).pow(2) + ((ys - ev) / rv).pow(2) + 1e-12)
+            t_eye = ((de - 0.78) / 0.32).clamp(0.0, 1.0)
+            cut_w = 0.5 * (1.0 - torch.cos(math.pi * t_eye))
+            weight = weight * cut_w
+
+    return weight
+
+
+def _patch_l1_ssim_loss(
+    pred_masked: torch.Tensor,
+    gt_img: torch.Tensor,
+    box_tuple,
+    lambda_dssim: float,
+) -> torch.Tensor:
+    x0, y0, x1, y1 = box_tuple
+    p_pred = pred_masked[:, y0:y1, x0:x1]
+    p_gt = gt_img[:, y0:y1, x0:x1]
+    return (1.0 - lambda_dssim) * l1_loss(p_pred, p_gt) + lambda_dssim * (1.0 - ssim(p_pred, p_gt))
+
+
+def training(
+    dataset,
+    opt,
+    pipe,
+    testing_iterations,
+    saving_iterations,
+    checkpoint_iterations,
+    checkpoint,
+    debug_from,
+):
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     if dataset.bind_to_mesh:
-        gaussians = FlameGaussianModel(dataset.sh_degree, dataset.disable_flame_static_offset, dataset.not_finetune_flame_params)
+        gaussians = FlameGaussianModel(
+            dataset.sh_degree,
+            dataset.disable_flame_static_offset,
+            dataset.not_finetune_flame_params,
+        )
         mesh_renderer = NVDiffRenderer()
     else:
         gaussians = GaussianModel(dataset.sh_degree)
@@ -46,199 +141,359 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, opt)
 
+    outer_shell = None
+    outer_npz = os.path.join(dataset.source_path, "outer_shell.npz")
+    if dataset.bind_to_mesh and os.path.isfile(outer_npz):
+        outer_shell = OuterShellCoRasterState(outer_npz, gaussians)
+        print(
+            f"[OuterShell] Loaded {outer_shell.pos_up.shape[0]} P0 outer Gaussians "
+            f"({outer_shell.head_pos_up.shape[0]} head-bound) for in-training co-rasterization"
+        )
+        gaussians.apply_metric_safety_clamps()
+
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
-    iter_start = torch.cuda.Event(enable_timing = True)
-    iter_end = torch.cuda.Event(enable_timing = True)
+    iter_start = torch.cuda.Event(enable_timing=True)
+    iter_end = torch.cuda.Event(enable_timing=True)
 
-    loader_camera_train = DataLoader(scene.getTrainCameras(), batch_size=None, shuffle=True, num_workers=8, pin_memory=True, persistent_workers=True)
-    iter_camera_train = iter(loader_camera_train)
-    # viewpoint_stack = None
+    all_train_cams = scene.train_cameras[1.0]
+    orbit_cams = [c for c in all_train_cams if getattr(c, "timestep", None) == 0]
+    dynamic_cams = [c for c in all_train_cams if getattr(c, "timestep", 0) != 0]
+
+    use_balanced_sampling = len(orbit_cams) > 0 and len(dynamic_cams) > 0
+    if use_balanced_sampling:
+        print(
+            f"[Sampler] Balanced sampling enabled: {len(orbit_cams)} orbit views "
+            f"({int(ORBIT_SAMPLE_PROBABILITY * 100)}%) + {len(dynamic_cams)} dynamic frames "
+            f"({int((1.0 - ORBIT_SAMPLE_PROBABILITY) * 100)}%)"
+        )
+        loader_orbit = DataLoader(
+            CameraDataset(orbit_cams),
+            batch_size=None,
+            shuffle=True,
+            num_workers=4,
+            pin_memory=True,
+            persistent_workers=True,
+        )
+        loader_dynamic = DataLoader(
+            CameraDataset(dynamic_cams),
+            batch_size=None,
+            shuffle=True,
+            num_workers=4,
+            pin_memory=True,
+            persistent_workers=True,
+        )
+        iter_orbit = iter(loader_orbit)
+        iter_dynamic = iter(loader_dynamic)
+        loader_camera_train = None
+        iter_camera_train = None
+    else:
+        loader_camera_train = DataLoader(
+            scene.getTrainCameras(),
+            batch_size=None,
+            shuffle=True,
+            num_workers=8,
+            pin_memory=True,
+            persistent_workers=True,
+        )
+        iter_camera_train = iter(loader_camera_train)
+        loader_orbit = None
+        loader_dynamic = None
+        iter_orbit = None
+        iter_dynamic = None
+
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
-    for iteration in range(first_iter, opt.iterations + 1):        
-        if network_gui.conn == None:
+    for iteration in range(first_iter, opt.iterations + 1):
+        if network_gui.conn is None:
             network_gui.try_connect()
-        while network_gui.conn != None:
+        while network_gui.conn is not None:
             try:
-                # receive data
                 net_image = None
-                # custom_cam, do_training, pipe.convert_SHs_python, pipe.compute_cov3D_python, keep_alive, scaling_modifer, use_original_mesh = network_gui.receive()
                 custom_cam, msg = network_gui.receive()
-
-                # render
-                if custom_cam != None:
-                    # mesh selection by timestep
-                    if gaussians.binding != None:
-                        gaussians.select_mesh_by_timestep(custom_cam.timestep, msg['use_original_mesh'])
-                    
-                    # gaussian splatting rendering
-                    if msg['show_splatting']:
-                        net_image = render(custom_cam, gaussians, pipe, background, msg['scaling_modifier'])["render"]
-                    
-                    # mesh rendering
-                    if gaussians.binding != None and msg['show_mesh']:
-                        out_dict = mesh_renderer.render_from_camera(gaussians.verts, gaussians.faces, custom_cam)
-
-                        rgba_mesh = out_dict['rgba'].squeeze(0).permute(2, 0, 1)  # (C, W, H)
+                if custom_cam is not None:
+                    if gaussians.binding is not None:
+                        gaussians.select_mesh_by_timestep(
+                            custom_cam.timestep, msg["use_original_mesh"]
+                        )
+                    if msg["show_splatting"]:
+                        net_image = render(
+                            custom_cam,
+                            gaussians,
+                            pipe,
+                            background,
+                            msg["scaling_modifier"],
+                            outer_shell=outer_shell,
+                        )["render"]
+                    if gaussians.binding is not None and msg["show_mesh"]:
+                        out_dict = mesh_renderer.render_from_camera(
+                            gaussians.verts, gaussians.faces, custom_cam
+                        )
+                        rgba_mesh = out_dict["rgba"].squeeze(0).permute(2, 0, 1)
                         rgb_mesh = rgba_mesh[:3, :, :]
                         alpha_mesh = rgba_mesh[3:, :, :]
-
-                        mesh_opacity = msg['mesh_opacity']
+                        mesh_opacity = msg["mesh_opacity"]
                         if net_image is None:
                             net_image = rgb_mesh
                         else:
-                            net_image = rgb_mesh * alpha_mesh * mesh_opacity  + net_image * (alpha_mesh * (1 - mesh_opacity) + (1 - alpha_mesh))
-
-                    # send data
-                    net_dict = {'num_timesteps': gaussians.num_timesteps, 'num_points': gaussians._xyz.shape[0]}
+                            net_image = rgb_mesh * alpha_mesh * mesh_opacity + net_image * (
+                                alpha_mesh * (1 - mesh_opacity) + (1 - alpha_mesh)
+                            )
+                    net_dict = {
+                        "num_timesteps": gaussians.num_timesteps,
+                        "num_points": gaussians._xyz.shape[0],
+                    }
                     network_gui.send(net_image, net_dict)
-                if msg['do_training'] and ((iteration < int(opt.iterations)) or not msg['keep_alive']):
+                if msg["do_training"] and (
+                    (iteration < int(opt.iterations)) or not msg["keep_alive"]
+                ):
                     break
-            except Exception as e:
-                # print(e)
+            except Exception:
                 network_gui.conn = None
 
         iter_start.record()
 
         gaussians.update_learning_rate(iteration)
 
-        # Every 1000 its we increase the levels of SH up to a maximum degree
         if iteration % 1000 == 0:
             gaussians.oneupSHdegree()
 
-        try:
-            viewpoint_cam = next(iter_camera_train)
-        except StopIteration:
-            iter_camera_train = iter(loader_camera_train)
-            viewpoint_cam = next(iter_camera_train)
+        if use_balanced_sampling:
+            if random.random() < ORBIT_SAMPLE_PROBABILITY:
+                try:
+                    viewpoint_cam = next(iter_orbit)
+                except StopIteration:
+                    iter_orbit = iter(loader_orbit)
+                    viewpoint_cam = next(iter_orbit)
+            else:
+                try:
+                    viewpoint_cam = next(iter_dynamic)
+                except StopIteration:
+                    iter_dynamic = iter(loader_dynamic)
+                    viewpoint_cam = next(iter_dynamic)
+        else:
+            try:
+                viewpoint_cam = next(iter_camera_train)
+            except StopIteration:
+                iter_camera_train = iter(loader_camera_train)
+                viewpoint_cam = next(iter_camera_train)
 
-        if gaussians.binding != None:
+        if gaussians.binding is not None:
             gaussians.select_mesh_by_timestep(viewpoint_cam.timestep)
 
-        # Render (with random background + foreground alpha de-haloing when fg_mask_path is provided)
         if (iteration - 1) == debug_from:
             pipe.debug = True
         has_fg_mask = getattr(viewpoint_cam, "gt_alpha_mask", None) is not None
         bg_iter = (
             torch.rand(3, dtype=torch.float32, device="cuda") if has_fg_mask else background
         )
-        render_pkg = render(viewpoint_cam, gaussians, pipe, bg_iter)
-        image, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+        render_pkg = render(
+            viewpoint_cam, gaussians, pipe, bg_iter, outer_shell=outer_shell
+        )
+        image = render_pkg["render"]
+        viewspace_point_tensor = render_pkg["viewspace_points"]
+        visibility_filter = render_pkg["visibility_filter"]
+        radii = render_pkg["radii"]
 
-        # Loss
         gt_image = viewpoint_cam.original_image.cuda()
+        img_h, img_w = int(image.shape[1]), int(image.shape[2])
+        weight_map = _build_spatial_weight_map(viewpoint_cam, img_h, img_w)
+
         losses = {}
         if has_fg_mask:
             alpha_m = viewpoint_cam.gt_alpha_mask.cuda()
-            # Subtract white-composited halo (1 - alpha) and re-composite over random bg_iter
             fg_premult = (gt_image - (1.0 - alpha_m)).clamp(0.0, 1.0)
             gt_image = fg_premult + bg_iter[:, None, None] * (1.0 - alpha_m)
             if render_pkg.get("alpha") is not None:
-                losses['alpha'] = l1_loss(render_pkg["alpha"], alpha_m) * 0.15
+                alpha_w_sum = weight_map.sum().clamp_min(64.0)
+                losses["alpha"] = (
+                    ((render_pkg["alpha"] - alpha_m).abs() * weight_map).sum()
+                    / alpha_w_sum
+                    * 0.15
+                )
 
-        losses['l1'] = l1_loss(image, gt_image) * (1.0 - opt.lambda_dssim)
-        losses['ssim'] = (1.0 - ssim(image, gt_image)) * opt.lambda_dssim
+        pred_masked = image * weight_map + gt_image.detach() * (1.0 - weight_map)
+        w_rgb_sum = (weight_map.sum() * 3.0).clamp_min(192.0)
+        losses["l1"] = (
+            ((image - gt_image).abs() * weight_map).sum() / w_rgb_sum * (1.0 - opt.lambda_dssim)
+        )
+        losses["ssim"] = (1.0 - ssim(pred_masked, gt_image)) * opt.lambda_dssim
 
-        if gaussians.binding != None:
+        roi_meta = getattr(viewpoint_cam, "roi_meta", None)
+        if isinstance(roi_meta, dict):
+            sx = float(img_w) / max(1.0, float(getattr(viewpoint_cam, "orig_width", img_w)))
+            sy = float(img_h) / max(1.0, float(getattr(viewpoint_cam, "orig_height", img_h)))
+            roi_accum = None
+            roi_weight_total = 0.0
+            for key, w_roi in (("face_box", 1.5), ("mouth_box", 2.2), ("eyes_box", 2.2)):
+                raw_box = roi_meta.get(key)
+                if isinstance(raw_box, list) and len(raw_box) == 4:
+                    scaled_box = _scale_box(raw_box, sx, sy, img_w, img_h)
+                    if scaled_box is not None:
+                        term = _patch_l1_ssim_loss(
+                            pred_masked, gt_image, scaled_box, opt.lambda_dssim
+                        ) * w_roi
+                        roi_accum = term if roi_accum is None else (roi_accum + term)
+                        roi_weight_total += w_roi
+            if roi_accum is not None and roi_weight_total > 0.0:
+                losses["roi"] = roi_accum / max(1.0, roi_weight_total * 0.5)
+
+        if gaussians.binding is not None and visibility_filter.any():
             if opt.metric_xyz:
-                losses['xyz'] = F.relu((gaussians._xyz*gaussians.face_scaling[gaussians.binding])[visibility_filter] - opt.threshold_xyz).norm(dim=1).mean() * opt.lambda_xyz
+                losses["xyz"] = (
+                    F.relu(
+                        (gaussians._xyz * gaussians.face_scaling[gaussians.binding])[
+                            visibility_filter
+                        ]
+                        - opt.threshold_xyz
+                    )
+                    .norm(dim=1)
+                    .mean()
+                    * opt.lambda_xyz
+                )
             else:
-                # losses['xyz'] = gaussians._xyz.norm(dim=1).mean() * opt.lambda_xyz
-                losses['xyz'] = F.relu(gaussians._xyz[visibility_filter].norm(dim=1) - opt.threshold_xyz).mean() * opt.lambda_xyz
+                losses["xyz"] = (
+                    F.relu(gaussians._xyz[visibility_filter].norm(dim=1) - opt.threshold_xyz).mean()
+                    * opt.lambda_xyz
+                )
 
             if opt.lambda_scale != 0:
                 if opt.metric_scale:
-                    losses['scale'] = F.relu(gaussians.get_scaling[visibility_filter] - opt.threshold_scale).norm(dim=1).mean() * opt.lambda_scale
+                    losses["scale"] = (
+                        F.relu(gaussians.get_scaling[visibility_filter] - opt.threshold_scale)
+                        .norm(dim=1)
+                        .mean()
+                        * opt.lambda_scale
+                    )
                 else:
-                    # losses['scale'] = F.relu(gaussians._scaling).norm(dim=1).mean() * opt.lambda_scale
-                    losses['scale'] = F.relu(torch.exp(gaussians._scaling[visibility_filter]) - opt.threshold_scale).norm(dim=1).mean() * opt.lambda_scale
+                    losses["scale"] = (
+                        F.relu(
+                            torch.exp(gaussians._scaling[visibility_filter]) - opt.threshold_scale
+                        )
+                        .norm(dim=1)
+                        .mean()
+                        * opt.lambda_scale
+                    )
 
             if opt.lambda_dynamic_offset != 0:
-                losses['dy_off'] = gaussians.compute_dynamic_offset_loss() * opt.lambda_dynamic_offset
+                losses["dy_off"] = (
+                    gaussians.compute_dynamic_offset_loss() * opt.lambda_dynamic_offset
+                )
 
             if opt.lambda_dynamic_offset_std != 0:
-                ti = viewpoint_cam.timestep
-                t_indices =[ti]
-                if ti > 0:
-                    t_indices.append(ti-1)
-                if ti < gaussians.num_timesteps - 1:
-                    t_indices.append(ti+1)
-                losses['dynamic_offset_std'] = gaussians.flame_param['dynamic_offset'].std(dim=0).mean() * opt.lambda_dynamic_offset_std
-        
+                losses["dynamic_offset_std"] = (
+                    gaussians.flame_param["dynamic_offset"].std(dim=0).mean()
+                    * opt.lambda_dynamic_offset_std
+                )
+
             if opt.lambda_laplacian != 0:
-                losses['lap'] = gaussians.compute_laplacian_loss() * opt.lambda_laplacian
-        
-        losses['total'] = sum([v for k, v in losses.items()])
-        losses['total'].backward()
+                losses["lap"] = gaussians.compute_laplacian_loss() * opt.lambda_laplacian
+
+        losses["total"] = sum([v for _, v in losses.items()])
+        losses["total"].backward()
+
+        # Strictly lock canonical orbit timestep 0 FLAME pose/expression so it never drifts vs P0
+        if gaussians.binding is not None and gaussians.flame_param is not None:
+            for _param_key in (
+                "rotation",
+                "neck_pose",
+                "jaw_pose",
+                "eyes_pose",
+                "translation",
+                "expr",
+            ):
+                _grad = gaussians.flame_param[_param_key].grad
+                if _grad is not None and _grad.shape[0] > 0:
+                    _grad[0].zero_()
 
         iter_end.record()
 
         with torch.no_grad():
-            # Progress bar
-            ema_loss_for_log = 0.4 * losses['total'].item() + 0.6 * ema_loss_for_log
+            ema_loss_for_log = 0.4 * losses["total"].item() + 0.6 * ema_loss_for_log
             if iteration % 10 == 0:
                 postfix = {"Loss": f"{ema_loss_for_log:.{7}f}"}
-                if 'xyz' in losses:
-                    postfix["xyz"] = f"{losses['xyz']:.{7}f}"
-                if 'scale' in losses:
-                    postfix["scale"] = f"{losses['scale']:.{7}f}"
-                if 'dy_off' in losses:
-                    postfix["dy_off"] = f"{losses['dy_off']:.{7}f}"
-                if 'lap' in losses:
-                    postfix["lap"] = f"{losses['lap']:.{7}f}"
-                if 'dynamic_offset_std' in losses:
-                    postfix["dynamic_offset_std"] = f"{losses['dynamic_offset_std']:.{7}f}"
+                if "roi" in losses:
+                    postfix["roi"] = f"{losses['roi'].item():.{5}f}"
+                if "scale" in losses:
+                    postfix["scale"] = f"{losses['scale'].item():.{6}f}"
+                postfix["pts"] = str(int(gaussians._xyz.shape[0]))
                 progress_bar.set_postfix(postfix)
                 progress_bar.update(10)
             if iteration == opt.iterations:
                 progress_bar.close()
 
-            # Log and save
-            training_report(tb_writer, iteration, losses, iter_start.elapsed_time(iter_end), testing_iterations, scene, render, (pipe, background))
-            if (iteration in saving_iterations):
-                print("[ITER {}] Saving Gaussians".format(iteration))
+            training_report(
+                tb_writer,
+                iteration,
+                losses,
+                iter_start.elapsed_time(iter_end),
+                testing_iterations,
+                scene,
+                render,
+                (pipe, background),
+            )
+            if iteration in saving_iterations:
+                if hasattr(gaussians, "apply_metric_safety_clamps"):
+                    gaussians.apply_metric_safety_clamps()
+                print(f"[ITER {iteration}] Saving Gaussians ({gaussians._xyz.shape[0]} inner pts)")
                 scene.save(iteration)
 
-            # Densification
             if iteration < opt.densify_until_iter:
-                # Keep track of max radii in image-space for pruning
-                gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
+                gaussians.max_radii2D[visibility_filter] = torch.max(
+                    gaussians.max_radii2D[visibility_filter], radii[visibility_filter]
+                )
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
 
-                if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
+                if (
+                    iteration > opt.densify_from_iter
+                    and iteration % opt.densification_interval == 0
+                ):
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold)
-                
-                if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
+                    eff_grad_thresh = (
+                        opt.densify_grad_threshold * 2.5
+                        if gaussians._xyz.shape[0] >= MAX_INNER_SPLATS
+                        else opt.densify_grad_threshold
+                    )
+                    gaussians.densify_and_prune(
+                        eff_grad_thresh, 0.005, scene.cameras_extent, size_threshold
+                    )
+                    if hasattr(gaussians, "apply_metric_safety_clamps"):
+                        gaussians.apply_metric_safety_clamps()
+
+                if iteration % opt.opacity_reset_interval == 0 or (
+                    dataset.white_background and iteration == opt.densify_from_iter
+                ):
                     gaussians.reset_opacity()
 
-            # Optimizer step
             if iteration < opt.iterations:
                 gaussians.optimizer.step()
-                gaussians.optimizer.zero_grad(set_to_none = True)
+                gaussians.optimizer.zero_grad(set_to_none=True)
+                if hasattr(gaussians, "apply_metric_safety_clamps"):
+                    gaussians.apply_metric_safety_clamps()
 
-            if (iteration in checkpoint_iterations):
-                print("[ITER {}] Saving Checkpoint".format(iteration))
-                torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+            if iteration in checkpoint_iterations:
+                print(f"[ITER {iteration}] Saving Checkpoint")
+                torch.save(
+                    (gaussians.capture(), iteration),
+                    scene.model_path + "/chkpnt" + str(iteration) + ".pth",
+                )
 
-def prepare_output_and_logger(args):    
+
+def prepare_output_and_logger(args):
     if not args.model_path:
-        if os.getenv('OAR_JOB_ID'):
-            unique_str=os.getenv('OAR_JOB_ID')
+        if os.getenv("OAR_JOB_ID"):
+            unique_str = os.getenv("OAR_JOB_ID")
         else:
             unique_str = str(uuid.uuid4())
         args.model_path = os.path.join("./output/", unique_str[0:10])
-        
-    # Set up output folder
+
     print("Output folder: {}".format(args.model_path))
-    os.makedirs(args.model_path, exist_ok = True)
-    with open(os.path.join(args.model_path, "cfg_args"), 'w') as cfg_log_f:
+    os.makedirs(args.model_path, exist_ok=True)
+    with open(os.path.join(args.model_path, "cfg_args"), "w") as cfg_log_f:
         cfg_log_f.write(str(Namespace(**vars(args))))
 
-    # Create Tensorboard writer
     tb_writer = None
     if TENSORBOARD_FOUND:
         tb_writer = SummaryWriter(args.model_path)
@@ -246,119 +501,124 @@ def prepare_output_and_logger(args):
         print("Tensorboard not available: not logging progress")
     return tb_writer
 
-def training_report(tb_writer, iteration, losses, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs):
-    if tb_writer:
-        tb_writer.add_scalar('train_loss_patches/l1_loss', losses['l1'].item(), iteration)
-        tb_writer.add_scalar('train_loss_patches/ssim_loss', losses['ssim'].item(), iteration)
-        if 'xyz' in losses:
-            tb_writer.add_scalar('train_loss_patches/xyz_loss', losses['xyz'].item(), iteration)
-        if 'scale' in losses:
-            tb_writer.add_scalar('train_loss_patches/scale_loss', losses['scale'].item(), iteration)
-        if 'dynamic_offset' in losses:
-            tb_writer.add_scalar('train_loss_patches/dynamic_offset', losses['dynamic_offset'].item(), iteration)
-        if 'laplacian' in losses:
-            tb_writer.add_scalar('train_loss_patches/laplacian', losses['laplacian'].item(), iteration)
-        if 'dynamic_offset_std' in losses:
-            tb_writer.add_scalar('train_loss_patches/dynamic_offset_std', losses['dynamic_offset_std'].item(), iteration)
-        tb_writer.add_scalar('train_loss_patches/total_loss', losses['total'].item(), iteration)
-        tb_writer.add_scalar('iter_time', elapsed, iteration)
 
-    # Report test and samples of training set
+def training_report(
+    tb_writer,
+    iteration,
+    losses,
+    elapsed,
+    testing_iterations,
+    scene: Scene,
+    renderFunc,
+    renderArgs,
+):
+    if tb_writer:
+        tb_writer.add_scalar("train_loss_patches/l1_loss", losses["l1"].item(), iteration)
+        tb_writer.add_scalar("train_loss_patches/ssim_loss", losses["ssim"].item(), iteration)
+        if "roi" in losses:
+            tb_writer.add_scalar("train_loss_patches/roi_loss", losses["roi"].item(), iteration)
+        if "xyz" in losses:
+            tb_writer.add_scalar("train_loss_patches/xyz_loss", losses["xyz"].item(), iteration)
+        if "scale" in losses:
+            tb_writer.add_scalar(
+                "train_loss_patches/scale_loss", losses["scale"].item(), iteration
+            )
+        tb_writer.add_scalar("train_loss_patches/total_loss", losses["total"].item(), iteration)
+        tb_writer.add_scalar("iter_time", elapsed, iteration)
+
     if iteration in testing_iterations:
-        print("[ITER {}] Evaluating".format(iteration))
         torch.cuda.empty_cache()
         validation_configs = (
-            {'name': 'val', 'cameras' : scene.getValCameras()},
-            {'name': 'test', 'cameras' : scene.getTestCameras()},
+            {"name": "val", "cameras": scene.getValCameras()},
+            {"name": "test", "cameras": scene.getTestCameras()},
         )
-
         for config in validation_configs:
-            if config['cameras'] and len(config['cameras']) > 0:
+            if config["cameras"] and len(config["cameras"]) > 0:
+                print(f"[ITER {iteration}] Evaluating {config['name']}")
                 l1_test = 0.0
                 psnr_test = 0.0
                 ssim_test = 0.0
                 lpips_test = 0.0
-                num_vis_img = 10
                 image_cache = []
                 gt_image_cache = []
-                vis_ct = 0
-                for idx, viewpoint in tqdm(enumerate(DataLoader(config['cameras'], shuffle=False, batch_size=None, num_workers=8)), total=len(config['cameras'])):
+                for idx, viewpoint in tqdm(
+                    enumerate(
+                        DataLoader(config["cameras"], shuffle=False, batch_size=None, num_workers=4)
+                    ),
+                    total=len(config["cameras"]),
+                ):
                     if scene.gaussians.num_timesteps > 1:
                         scene.gaussians.select_mesh_by_timestep(viewpoint.timestep)
-                    image = torch.clamp(renderFunc(viewpoint, scene.gaussians, *renderArgs)["render"], 0.0, 1.0)
+                    image = torch.clamp(
+                        renderFunc(viewpoint, scene.gaussians, *renderArgs)["render"], 0.0, 1.0
+                    )
                     gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
-                    if tb_writer and (idx % (len(config['cameras']) // num_vis_img) == 0):
-                        tb_writer.add_images(config['name'] + "_{}/render".format(vis_ct), image[None], global_step=iteration)
-                        error_image = error_map(image, gt_image)
-                        tb_writer.add_images(config['name'] + "_{}/error".format(vis_ct), error_image[None], global_step=iteration)
-                        if iteration == testing_iterations[0]:
-                            tb_writer.add_images(config['name'] + "_{}/ground_truth".format(vis_ct), gt_image[None], global_step=iteration)
-                        vis_ct += 1
                     l1_test += l1_loss(image, gt_image).mean().double()
                     psnr_test += psnr(image, gt_image).mean().double()
                     ssim_test += ssim(image, gt_image).mean().double()
-
                     image_cache.append(image)
                     gt_image_cache.append(gt_image)
-
-                    if idx == len(config['cameras']) - 1 or len(image_cache) == 16:
+                    if idx == len(config["cameras"]) - 1 or len(image_cache) == 16:
                         batch_img = torch.stack(image_cache, dim=0)
                         batch_gt_img = torch.stack(gt_image_cache, dim=0)
                         lpips_test += lpips(batch_img, batch_gt_img).sum().double()
                         image_cache = []
                         gt_image_cache = []
-
-                psnr_test /= len(config['cameras'])
-                l1_test /= len(config['cameras'])          
-                lpips_test /= len(config['cameras'])          
-                ssim_test /= len(config['cameras'])          
-                print("[ITER {}] Evaluating {}: L1 {:.4f} PSNR {:.4f} SSIM {:.4f} LPIPS {:.4f}".format(iteration, config['name'], l1_test, psnr_test, ssim_test, lpips_test))
-                if tb_writer:
-                    tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
-                    tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
-                    tb_writer.add_scalar(config['name'] + '/loss_viewpoint - ssim', ssim_test, iteration)
-                    tb_writer.add_scalar(config['name'] + '/loss_viewpoint - lpips', lpips_test, iteration)
-
-        if tb_writer:
-            tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
-            tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
+                psnr_test /= len(config["cameras"])
+                l1_test /= len(config["cameras"])
+                lpips_test /= len(config["cameras"])
+                ssim_test /= len(config["cameras"])
+                print(
+                    f"[ITER {iteration}] Evaluating {config['name']}: "
+                    f"L1 {l1_test:.4f} PSNR {psnr_test:.4f} SSIM {ssim_test:.4f} LPIPS {lpips_test:.4f}"
+                )
         torch.cuda.empty_cache()
 
+
 if __name__ == "__main__":
-    # Set up command line argument parser
     parser = ArgumentParser(description="Training script parameters")
     lp = ModelParams(parser)
     op = OptimizationParams(parser)
     pp = PipelineParams(parser)
-    parser.add_argument('--ip', type=str, default="127.0.0.1")
-    parser.add_argument('--port', type=int, default=6009)
-    parser.add_argument('--debug_from', type=int, default=-1)
-    parser.add_argument('--detect_anomaly', action='store_true', default=False)
-    parser.add_argument("--interval", type=int, default=60_000, help="A shared iteration interval for test and saving results and checkpoints.")
+    parser.add_argument("--ip", type=str, default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=6009)
+    parser.add_argument("--debug_from", type=int, default=-1)
+    parser.add_argument("--detect_anomaly", action="store_true", default=False)
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=60_000,
+        help="A shared iteration interval for test and saving results and checkpoints.",
+    )
     parser.add_argument("--test_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--save_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
-    parser.add_argument("--start_checkpoint", type=str, default = None)
+    parser.add_argument("--start_checkpoint", type=str, default=None)
     args = parser.parse_args(sys.argv[1:])
     if args.interval > op.iterations:
         args.interval = op.iterations // 5
     if len(args.test_iterations) == 0:
-        args.test_iterations.extend(list(range(args.interval, args.iterations+1, args.interval)))
+        args.test_iterations.extend(list(range(args.interval, args.iterations + 1, args.interval)))
     if len(args.save_iterations) == 0:
-        args.save_iterations.extend(list(range(args.interval, args.iterations+1, args.interval)))
+        args.save_iterations.extend(list(range(args.interval, args.iterations + 1, args.interval)))
     if len(args.checkpoint_iterations) == 0:
-        args.checkpoint_iterations.extend(list(range(args.interval, args.iterations+1, args.interval)))
-    
+        args.checkpoint_iterations.extend(
+            list(range(args.interval, args.iterations + 1, args.interval))
+        )
+
     print("Optimizing " + args.model_path)
-
-    # Initialize system state (RNG)
     safe_state(args.quiet)
-
-    # Start GUI server, configure and run training
     network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.checkpoint_iterations, args.start_checkpoint, args.debug_from)
-
-    # All done
+    training(
+        lp.extract(args),
+        op.extract(args),
+        pp.extract(args),
+        args.test_iterations,
+        args.save_iterations,
+        args.checkpoint_iterations,
+        args.start_checkpoint,
+        args.debug_from,
+    )
     print("\nTraining complete.")

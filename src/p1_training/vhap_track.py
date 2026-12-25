@@ -14,7 +14,11 @@ from pathlib import Path
 
 from p1_training.alpha import generate_alpha_maps
 from p1_training.assets import require_flame_assets
-from p1_training.enums import PYTORCH_CUDA_ALLOC_CONF_VALUE
+from p1_training.enums import (
+    PHOTOMETRIC_SCALE_FACTOR,
+    PYTORCH_CUDA_ALLOC_CONF_VALUE,
+    TrackingConst,
+)
 from p1_training.schemas import P1PipelinePaths, TrackingConfig
 
 
@@ -47,6 +51,8 @@ def extract_video_frames(video_path: Path, images_dir: Path, fps: int) -> int:
             str(video_path),
             "-vf",
             f"fps={fps}",
+            "-q:v",
+            "2",
             "-start_number",
             "0",
             str(images_dir / "%06d.jpg"),
@@ -98,7 +104,27 @@ def run_vhap_tracking(
         "--data.landmark_detector_njobs",
         str(cfg.landmark_njobs),
     ]
-    if not cfg.photometric:
+    if cfg.photometric:
+        cmd.extend(
+            [
+                "--data.scale_factor",
+                str(PHOTOMETRIC_SCALE_FACTOR),
+                "--data.use_alpha_map",
+                "--model.tex_resolution",
+                str(int(TrackingConst.PHOTOMETRIC_TEX_RES)),
+                "--pipeline.rgb_init_texture.num_steps",
+                str(int(TrackingConst.PHOTOMETRIC_INIT_STEPS)),
+                "--pipeline.rgb_init_all.num_steps",
+                str(int(TrackingConst.PHOTOMETRIC_INIT_STEPS)),
+                "--pipeline.rgb_init_offset.num_steps",
+                "0",
+                "--pipeline.rgb_sequential_tracking.num_steps",
+                "0",
+                "--pipeline.rgb_global_tracking.num_epochs",
+                str(int(TrackingConst.PHOTOMETRIC_GLOBAL_EPOCHS)),
+            ]
+        )
+    else:
         cmd.append("--exp.no-photometric")
 
     subprocess.run(cmd, check=True, env=_build_subproc_env(paths))
@@ -144,6 +170,8 @@ def export_vhap_as_nerf(take_name: str, paths: P1PipelinePaths) -> Path:
             str(src_dir),
             "--tgt-folder",
             str(tgt_dir),
+            "--scale-factor",
+            "1.0",
             "--background-color",
             "white",
             "--no-create-mask-from-mesh",

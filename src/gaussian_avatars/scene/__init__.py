@@ -144,6 +144,13 @@ class Scene:
         if gaussians.binding != None:
             self.gaussians.load_meshes(scene_info.train_meshes, scene_info.test_meshes, 
                                        scene_info.tgt_train_meshes, scene_info.tgt_test_meshes)
+            outer_npz = os.path.join(args.source_path, "outer_shell.npz")
+            if not self.loaded_iter and os.path.isfile(outer_npz) and hasattr(self.gaussians, "set_active_faces"):
+                with np.load(outer_npz) as outer_data:
+                    if "active_face_indices" in outer_data:
+                        active_idx = outer_data["active_face_indices"]
+                        print(f"[OuterShell] Restricting trainable FLAME faces to {len(active_idx)} inner-face triangles")
+                        self.gaussians.set_active_faces(active_idx)
         
         # create gaussians
         if self.loaded_iter:

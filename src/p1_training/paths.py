@@ -19,6 +19,7 @@ DEFAULT_WORK_DIR: Path = PROJECT_ROOT / "workspace"
 DEFAULT_ORBIT_DIR: Path = REPO_ROOT / "avatar-360-preprocess" / "workspace" / "dataset_207_colmap"
 DEFAULT_FACE_DYNAMIC_DIR: Path = REPO_ROOT / "samples" / "current_subject" / "face_dynamic"
 DEFAULT_WEB_FLAME_DIR: Path = REPO_ROOT / "avatar-360-web" / "public" / "flame"
+DEFAULT_OUTER_PLY_PATH: Path = REPO_ROOT / "avatar-360-web" / "public" / "models" / "avatar_360.ply"
 
 
 def build_pipeline_paths(
@@ -27,6 +28,7 @@ def build_pipeline_paths(
     face_dynamic_dir: Path = DEFAULT_FACE_DYNAMIC_DIR,
     work_dir: Path = DEFAULT_WORK_DIR,
     web_out_dir: Path = DEFAULT_WEB_FLAME_DIR,
+    outer_ply_path: Path | None = None,
 ) -> P1PipelinePaths:
     """Build a complete, self-contained ``P1PipelinePaths`` bundle.
 
@@ -37,11 +39,18 @@ def build_pipeline_paths(
         face_dynamic_dir: Subject dynamic video capture directory containing ``takes/``.
         work_dir: Intermediate artifacts directory for this run.
         web_out_dir: Target directory for WebGL2 FLAME binary exports.
+        outer_ply_path: Optional P0 ``avatar_360.ply`` path for 360 outer-shell co-rasterization;
+            auto-detected from ``DEFAULT_OUTER_PLY_PATH`` when omitted and present on disk.
 
     Returns:
         Validated ``P1PipelinePaths`` instance.
     """
     resolved_work = work_dir.resolve()
+    resolved_outer: Path | None = None
+    if outer_ply_path is not None:
+        resolved_outer = outer_ply_path.resolve()
+    elif DEFAULT_OUTER_PLY_PATH.is_file():
+        resolved_outer = DEFAULT_OUTER_PLY_PATH.resolve()
     return P1PipelinePaths(
         project_root=PROJECT_ROOT,
         vhap_src_dir=VHAP_SRC_DIR,
@@ -56,6 +65,7 @@ def build_pipeline_paths(
         merged_dir=resolved_work / "merged",
         gv_out_dir=resolved_work / "ga_out",
         web_out_dir=web_out_dir.resolve(),
+        outer_ply_path=resolved_outer,
     )
 
 

@@ -40,6 +40,37 @@ class FlameGaussianModel(GaussianModel):
             self.binding = torch.arange(len(self.flame_model.faces)).cuda()
             self.binding_counter = torch.ones(len(self.flame_model.faces), dtype=torch.int32).cuda()
 
+    def set_active_faces(self, active_face_indices):
+        total_faces = len(self.flame_model.faces)
+        active_t = torch.as_tensor(active_face_indices, dtype=torch.int32, device="cuda")
+        self.binding = active_t
+        self.binding_counter = torch.zeros(total_faces, dtype=torch.int32, device="cuda")
+        self.binding_counter[active_t.long()] = 1
+
+    def apply_metric_safety_clamps(
+        self,
+        min_world_scale=0.00012,
+        max_world_scale=0.0055,
+        max_anisotropy=4.5,
+        max_metric_offset=0.014,
+    ):
+        if self.binding is None or self.face_scaling is None or self._scaling.numel() == 0:
+            return
+        with torch.no_grad():
+            sf = self.face_scaling[self.binding].clamp_min(1e-5)
+            min_log_s = torch.log(min_world_scale / sf)
+            max_log_s = torch.log(max_world_scale / sf)
+            self._scaling.data.clamp_(min=min_log_s, max=max_log_s)
+            max_axis = self._scaling.data.max(dim=1, keepdim=True).values
+            self._scaling.data.clamp_min_(max_axis - float(np.log(max_anisotropy)))
+
+            metric_xyz = self._xyz.data * sf
+            norms = metric_xyz.norm(dim=1, keepdim=True).clamp_min(1e-8)
+            exceed = norms > max_metric_offset
+            if exceed.any():
+                scale_down = torch.where(exceed, max_metric_offset / norms, torch.ones_like(norms))
+                self._xyz.data.mul_(scale_down)
+
     def load_meshes(self, train_meshes, test_meshes, tgt_train_meshes, tgt_test_meshes):
         if self.flame_param is None:
             meshes = {**train_meshes, **test_meshes}

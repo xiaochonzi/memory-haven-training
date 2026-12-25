@@ -9,28 +9,139 @@
 # For inquiries contact  george.drettakis@inria.fr
 #
 
-import torch
 import math
-from typing import Union
+from typing import Optional, Union
+import numpy as np
+import torch
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+from roma import quat_product, quat_wxyz_to_xyzw, quat_xyzw_to_wxyz, rotmat_to_unitquat
 from scene import GaussianModel, FlameGaussianModel
+from flame_model.lbs import batch_rodrigues
 from utils.sh_utils import eval_sh
 
-def render(viewpoint_camera, pc : Union[GaussianModel, FlameGaussianModel], pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, override_color = None):
-    """
-    Render the scene. 
-    
-    Background tensor (bg_color) must be on GPU!
-    """
- 
-    # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
-    screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
+
+class OuterShellCoRasterState:
+    """Frozen P0 360-degree outer-shell Gaussians on GPU for in-training seam co-rasterization."""
+
+    def __init__(self, npz_path: str, gaussians: FlameGaussianModel):
+        with np.load(npz_path) as data:
+            pos_up = np.asarray(data["outer_pos_up"], dtype=np.float32)
+            quat_up = np.asarray(data["outer_quat_up_wxyz"], dtype=np.float32)
+            scale_up = np.asarray(data["outer_scale_up"], dtype=np.float32)
+            opacity = np.asarray(data["outer_opacity"], dtype=np.float32).reshape(-1, 1)
+            dc = np.asarray(data["outer_dc"], dtype=np.float32)[:, None, :]
+            sh_rest = (
+                np.asarray(data["outer_sh_rest_cm"], dtype=np.float32)
+                .reshape(-1, 3, 15)
+                .transpose(0, 2, 1)
+            )
+            head_w = np.asarray(data["outer_head_weight"], dtype=np.float32)
+
+        self.pos_up = torch.from_numpy(pos_up).cuda()
+        self.quat_up = torch.nn.functional.normalize(torch.from_numpy(quat_up).cuda(), dim=1)
+        self.scale_up = torch.from_numpy(scale_up).cuda()
+        self.opacity = torch.from_numpy(opacity).cuda()
+        self.shs = torch.from_numpy(np.concatenate([dc, sh_rest], axis=1)).contiguous().cuda()
+
+        head_mask = torch.from_numpy(head_w >= 0.45).cuda()
+        self.head_pos_up = self.pos_up[head_mask]
+        self.head_quat_up = self.quat_up[head_mask]
+        self.head_scale_up = self.scale_up[head_mask]
+        self.head_opacity = self.opacity[head_mask]
+        self.head_shs = self.shs[head_mask]
+
+        with torch.no_grad():
+            fm = gaussians.flame_model
+            fp = gaussians.flame_param
+            n_shape = gaussians.n_shape
+            v_shaped = (
+                fm.v_template
+                + torch.einsum("l,vkl->vk", fp["shape"][:n_shape], fm.shapedirs[:, :, :n_shape])
+                + fp["static_offset"][0]
+            )
+            joints = fm.J_regressor @ v_shaped
+            self.j0 = joints[0].detach().clone()
+            self.j1 = joints[1].detach().clone()
+            self.t0 = fp["translation"][0].detach().clone()
+
+    def get_posed_outer(self, gaussians: FlameGaussianModel, timestep: int):
+        """Return ``(xyz, opacity, scale, rot_wxyz, shs)`` of frozen outer splats for ``timestep``."""
+        if timestep == 0:
+            return self.pos_up, self.opacity, self.scale_up, self.quat_up, self.shs
+
+        with torch.no_grad():
+            fp = gaussians.flame_param
+            rot_t = fp["rotation"][[timestep]]
+            neck_t = fp["neck_pose"][[timestep]]
+            trans_t = fp["translation"][timestep]
+            r0 = batch_rodrigues(rot_t)[0]
+            r1 = batch_rodrigues(neck_t)[0]
+            r_head = r0 @ r1
+            pivot0 = self.j1 + self.t0
+            rel = self.head_pos_up - pivot0[None, :]
+            new_pivot = self.j0 + (r0 @ (self.j1 - self.j0)) + trans_t
+            posed_xyz = (rel @ r_head.T) + new_pivot[None, :]
+
+            q_head_xyzw = rotmat_to_unitquat(r_head[None, :, :]).expand(
+                self.head_quat_up.shape[0], -1
+            )
+            posed_quat = quat_xyzw_to_wxyz(
+                quat_product(q_head_xyzw, quat_wxyz_to_xyzw(self.head_quat_up))
+            )
+            posed_quat = torch.nn.functional.normalize(posed_quat, dim=1)
+        return posed_xyz, self.head_opacity, self.head_scale_up, posed_quat, self.head_shs
+
+
+def render(
+    viewpoint_camera,
+    pc: Union[GaussianModel, FlameGaussianModel],
+    pipe,
+    bg_color: torch.Tensor,
+    scaling_modifier=1.0,
+    override_color=None,
+    outer_shell: Optional[OuterShellCoRasterState] = None,
+):
+    """Render trainable inner FLAME Gaussians (optionally co-rasterized with frozen P0 outer shell)."""
+    inner_xyz = pc.get_xyz
+    n_inner = int(inner_xyz.shape[0])
+    inner_opacity = pc.get_opacity
+
+    use_outer = (
+        outer_shell is not None
+        and override_color is None
+        and not pipe.compute_cov3D_python
+        and getattr(viewpoint_camera, "timestep", None) is not None
+    )
+
+    if use_outer:
+        o_xyz, o_opac, o_scales, o_rots, o_shs = outer_shell.get_posed_outer(
+            pc, int(viewpoint_camera.timestep)
+        )
+        means3D = torch.cat([inner_xyz, o_xyz], dim=0)
+        opacity = torch.cat([inner_opacity, o_opac], dim=0)
+        scales = torch.cat([pc.get_scaling, o_scales], dim=0)
+        rotations = torch.cat([pc.get_rotation, o_rots], dim=0)
+        cov3D_precomp = None
+    else:
+        means3D = inner_xyz
+        opacity = inner_opacity
+        scales = None
+        rotations = None
+        cov3D_precomp = None
+        if pipe.compute_cov3D_python:
+            cov3D_precomp = pc.get_covariance(scaling_modifier)
+        else:
+            scales = pc.get_scaling
+            rotations = pc.get_rotation
+
+    screenspace_points = (
+        torch.zeros_like(means3D, dtype=means3D.dtype, requires_grad=True, device="cuda") + 0
+    )
     try:
         screenspace_points.retain_grad()
-    except:
+    except Exception:
         pass
 
-    # Set up rasterization configuration
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
     tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
 
@@ -46,59 +157,48 @@ def render(viewpoint_camera, pc : Union[GaussianModel, FlameGaussianModel], pipe
         sh_degree=pc.active_sh_degree,
         campos=viewpoint_camera.camera_center.cuda(),
         prefiltered=False,
-        debug=pipe.debug
+        debug=pipe.debug,
     )
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
-    means3D = pc.get_xyz
-    means2D = screenspace_points
-    opacity = pc.get_opacity
-
-    # If precomputed 3d covariance is provided, use it. If not, then it will be computed from
-    # scaling / rotation by the rasterizer.
-    scales = None
-    rotations = None
-    cov3D_precomp = None
-    if pipe.compute_cov3D_python:
-        cov3D_precomp = pc.get_covariance(scaling_modifier)
-    else:
-        scales = pc.get_scaling
-        rotations = pc.get_rotation
-
-    # If precomputed colors are provided, use them. Otherwise, if it is desired to precompute colors
-    # from SHs in Python, do it. If not, then SH -> RGB conversion will be done by rasterizer.
     shs = None
     colors_precomp = None
     if override_color is None:
+        all_features = (
+            torch.cat([pc.get_features, o_shs], dim=0) if use_outer else pc.get_features
+        )
         if pipe.convert_SHs_python:
-            shs_view = pc.get_features.transpose(1, 2).view(-1, 3, (pc.max_sh_degree+1)**2)
-            dir_pp = (pc.get_xyz - viewpoint_camera.camera_center.repeat(pc.get_features.shape[0], 1))
-            dir_pp_normalized = dir_pp/dir_pp.norm(dim=1, keepdim=True)
+            shs_view = all_features.transpose(1, 2).view(-1, 3, (pc.max_sh_degree + 1) ** 2)
+            dir_pp = means3D - viewpoint_camera.camera_center.cuda().repeat(
+                all_features.shape[0], 1
+            )
+            dir_pp_normalized = dir_pp / dir_pp.norm(dim=1, keepdim=True)
             sh2rgb = eval_sh(pc.active_sh_degree, shs_view, dir_pp_normalized)
             colors_precomp = torch.clamp_min(sh2rgb + 0.5, 0.0)
         else:
-            shs = pc.get_features
+            shs = all_features
     else:
         colors_precomp = override_color
 
-    # Rasterize visible Gaussians to image, obtain their radii (on screen). 
     _r_out = rasterizer(
-        means3D = means3D,
-        means2D = means2D,
-        shs = shs,
-        colors_precomp = colors_precomp,
-        opacities = opacity,
-        scales = scales,
-        rotations = rotations,
-        cov3D_precomp = cov3D_precomp)
-    rendered_image, radii = _r_out[0], _r_out[1]
+        means3D=means3D,
+        means2D=screenspace_points,
+        shs=shs,
+        colors_precomp=colors_precomp,
+        opacities=opacity,
+        scales=scales,
+        rotations=rotations,
+        cov3D_precomp=cov3D_precomp,
+    )
+    rendered_image, radii_all = _r_out[0], _r_out[1]
     rendered_alpha = _r_out[3] if isinstance(_r_out, tuple) and len(_r_out) >= 4 else None
+    radii_inner = radii_all[:n_inner]
 
-    # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
-    # They will be excluded from value updates used in the splitting criteria.
-    return {"render": rendered_image,
-            "alpha": rendered_alpha,
-            "viewspace_points": screenspace_points,
-            "visibility_filter" : radii > 0,
-            "radii": radii}
+    return {
+        "render": rendered_image,
+        "alpha": rendered_alpha,
+        "viewspace_points": screenspace_points,
+        "visibility_filter": radii_inner > 0,
+        "radii": radii_inner,
+    }

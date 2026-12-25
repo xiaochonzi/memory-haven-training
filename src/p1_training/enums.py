@@ -59,16 +59,28 @@ class FlameTopologyConst(IntEnum):
     SH_REST_COEFF_COUNT = 45
 
 
+class OuterShellConst(IntEnum):
+    """Topology extensions for rigid P0 360-degree outer-shell LBS anchor triangles."""
+
+    NUM_RIGID_ANCHOR_FACES = 5
+    NUM_RIGID_ANCHOR_VERTS = 15
+    EXTENDED_NUM_VERTS = 5158
+    EXTENDED_NUM_FACES = 10149
+
+
 class TrackingConst(IntEnum):
     """Default VHAP monocular tracking & RVM alpha parameters (matching Colab L4 run)."""
 
-    TRACK_FPS = 15
+    TRACK_FPS = 24
     VHAP_LANDMARK_NJOBS = 4
     RVM_WARMUP_FRAMES = 10
+    PHOTOMETRIC_TEX_RES = 512
+    PHOTOMETRIC_INIT_STEPS = 250
+    PHOTOMETRIC_GLOBAL_EPOCHS = 15
 
 
 class TrainingConst(IntEnum):
-    """Default GaussianAvatars training parameters (matching Colab run3 full-frame 50k)."""
+    """Default GaussianAvatars training parameters (matching Colab L4 full-frame 50k)."""
 
     ITERATIONS = 50_000
     SAVE_INTERVAL = 10_000
@@ -77,8 +89,10 @@ class TrainingConst(IntEnum):
 
 
 RVM_DOWNSAMPLE_RATIO: float = 0.5
+PHOTOMETRIC_SCALE_FACTOR: float = 0.5
 WHITE_BG_VALUE: float = 255.0
-JPEG_SAVE_QUALITY: int = 95
+JPEG_SAVE_QUALITY: int = 98
+OUTER_SHELL_ARCHIVE_NAME: str = "outer_shell.npz"
 MIN_TAKE_PREFIX: str = "take_"
 PYTORCH_CUDA_ALLOC_CONF_VALUE: str = "expandable_segments:True"
 
