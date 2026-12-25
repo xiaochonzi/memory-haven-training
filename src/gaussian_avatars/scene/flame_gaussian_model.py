@@ -42,10 +42,10 @@ class FlameGaussianModel(GaussianModel):
 
     def set_active_faces(self, active_face_indices):
         total_faces = len(self.flame_model.faces)
-        active_t = torch.as_tensor(active_face_indices, dtype=torch.int32, device="cuda")
+        active_t = torch.as_tensor(active_face_indices, dtype=torch.long, device="cuda")
         self.binding = active_t
         self.binding_counter = torch.zeros(total_faces, dtype=torch.int32, device="cuda")
-        self.binding_counter[active_t.long()] = 1
+        self.binding_counter[active_t] = 1
 
     def apply_metric_safety_clamps(
         self,

@@ -329,11 +329,11 @@ class GaussianModel:
             binding = np.zeros((xyz.shape[0], len(binding_names)), dtype=np.int32)
             for idx, attr_name in enumerate(binding_names):
                 binding[:, idx] = np.asarray(plydata.elements[0][attr_name])
-            self.binding = torch.tensor(binding, dtype=torch.int32, device="cuda").squeeze(-1)
+            self.binding = torch.tensor(binding, dtype=torch.long, device="cuda").squeeze(-1)
             if self.binding_counter is not None:
                 total_faces = int(self.binding_counter.shape[0])
                 self.binding_counter = torch.bincount(
-                    self.binding.long(), minlength=total_faces
+                    self.binding, minlength=total_faces
                 ).to(dtype=torch.int32, device="cuda")
 
     def replace_tensor_to_optimizer(self, tensor, name):
