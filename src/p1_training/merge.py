@@ -631,17 +631,17 @@ def merge_orbit_and_dynamic_takes(
     seam_vert_idx = np.where(vert_w_in > 0.02)[0]
     eye_brow_idx = np.where(
         (vert_w_in > 0.45)
-        & (verts_orbit[:, 1] > float(anatomy.eye_mid[1]) - 0.020)
-        & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) + 0.032)
-        & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.056)
+        & (verts_orbit[:, 1] > float(anatomy.eye_mid[1]) - 0.011)
+        & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) + 0.010)
+        & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.048)
     )[0]
     mouth_vert_idx = np.where(
         (np.arange(num_verts) >= PROCEDURAL_TEETH_START_VID)
         | (
             (vert_w_in > 0.45)
-            & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) - 0.036)
-            & (verts_orbit[:, 1] > anatomy.chin_bottom_y + 0.010)
-            & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.038)
+            & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) - 0.052)
+            & (verts_orbit[:, 1] > float(anatomy.eye_mid[1]) - 0.078)
+            & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.028)
         )
     )[0]
     le_mask = lbs_np[:, 3] > 0.5

@@ -64,8 +64,10 @@ TEETH_SEED_BARY_OFFSETS: tuple[tuple[float, float], ...] = (
     (-0.20, 0.14),
     (0.20, 0.14),
 )
-TEETH_SEED_WORLD_SCALE_M: float = 0.00105
-TEETH_SEED_OPACITY: float = 0.040
+TEETH_SEED_WORLD_SCALE_M: float = 0.00115
+TEETH_SEED_OPACITY: float = 0.880
+ORAL_WALL_SEED_WORLD_SCALE_M: float = 0.00165
+ORAL_WALL_SEED_OPACITY: float = 0.940
 FALLBACK_SEED_WORLD_SCALE_M: float = 0.00090
 FALLBACK_SEED_OPACITY: float = 0.006
 
@@ -624,6 +626,91 @@ def refine_flame_static_offset_to_p0_surface(
     return v_cur.astype(np.float32), s_refined
 
 
+def detect_p0_lip_stomion_curve(
+    *,
+    positions_up: NDArray[np.float64],
+    dc: NDArray[np.float32],
+    opacities: NDArray[np.float32],
+    v_neutral: NDArray[np.float64],
+    lbs_weights: NDArray[np.float64],
+    anatomy: InnerFaceAnatomy,
+) -> NDArray[np.float64]:
+    """Fit smooth quadratic lip-parting curve ``y_stom(x) = c0 + c1*(x-x0) + c2*(x-x0)^2``.
+
+    Detects the dark closed-lip contact line directly from P0 splat luminance so upper-lip and
+    lower-lip P0 splats bind strictly to upper-jaw vs lower-jaw FLAME triangles without cross-jaw
+    tearing when the mouth opens. Falls back cleanly to the FLAME outer-lip jaw-LBS boundary on
+    sparse or synthetic test point clouds.
+    """
+    x0 = float(anatomy.eye_mid[0])
+    n_base = min(PROCEDURAL_TEETH_START_VID, len(v_neutral))
+    vw = v_neutral[:n_base]
+    jw = lbs_weights[:n_base, 2]
+
+    front_lip_v = (
+        (np.abs(vw[:, 0] - x0) < 0.014)
+        & (vw[:, 1] > anatomy.chin_bottom_y + 0.028)
+        & (vw[:, 1] < float(anatomy.eye_mid[1]) - 0.048)
+        & (vw[:, 2] > anatomy.nose_tip_z - 0.016)
+    )
+    up_v = front_lip_v & (jw <= 0.25)
+    lo_v = front_lip_v & (jw >= 0.70)
+    if np.any(up_v) and np.any(lo_v):
+        y_fallback = 0.5 * (float(np.min(vw[up_v, 1])) + float(np.max(vw[lo_v, 1])))
+    else:
+        y_fallback = float(anatomy.eye_mid[1]) - 0.0655
+
+    rgb = np.clip(0.5 + SH0_C0 * dc.astype(np.float64), 0.0, 1.0)
+    luma = 0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]
+    lip_win = (
+        (np.abs(positions_up[:, 0] - x0) <= 0.019)
+        & (positions_up[:, 1] >= y_fallback - 0.0085)
+        & (positions_up[:, 1] <= y_fallback + 0.0085)
+        & (positions_up[:, 2] >= anatomy.nose_tip_z - 0.021)
+        & (opacities >= 0.05)
+    )
+    if int(np.sum(lip_win)) < 120:
+        return np.array([y_fallback, 0.0, 3.5], dtype=np.float64)
+
+    xs_bin: list[float] = []
+    ys_bin: list[float] = []
+    for xc in np.linspace(-0.016, 0.016, 9):
+        col = lip_win & (np.abs((positions_up[:, 0] - x0) - xc) <= 0.0028)
+        if int(np.sum(col)) < 16:
+            continue
+        col_y = positions_up[col, 1]
+        col_l = luma[col]
+        dark_cut = float(np.percentile(col_l, 15.0))
+        dark_pts = col_y[col_l <= dark_cut + 1e-6]
+        if len(dark_pts) >= 2:
+            xs_bin.append(float(xc))
+            ys_bin.append(float(np.median(dark_pts)))
+
+    if len(xs_bin) < 4:
+        return np.array([y_fallback, 0.0, 3.5], dtype=np.float64)
+
+    x_arr = np.asarray(xs_bin, dtype=np.float64)
+    y_arr = np.asarray(ys_bin, dtype=np.float64)
+    poly = np.polyfit(x_arr, y_arr, deg=2)
+    c2 = float(np.clip(poly[0], -4.0, 14.0))
+    c1 = float(np.clip(poly[1], -0.18, 0.18))
+    c0 = float(np.clip(poly[2], y_fallback - 0.005, y_fallback + 0.005))
+    return np.array([c0, c1, c2], dtype=np.float64)
+
+
+def evaluate_stomion_y(
+    x_coord: NDArray[np.float64],
+    eye_mid_x: float,
+    stomion_coeffs: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Evaluate quadratic lip-parting height ``y_stom(x)`` at world ``x_coord``."""
+    dx = np.clip(x_coord - eye_mid_x, -0.025, 0.025)
+    return cast(
+        NDArray[np.float64],
+        stomion_coeffs[0] + stomion_coeffs[1] * dx + stomion_coeffs[2] * (dx * dx),
+    )
+
+
 def build_outer_shell_bundle(
     *,
     p0_ply_path: Path,
@@ -668,18 +755,68 @@ def build_outer_shell_bundle(
     ).astype(np.bool_)
 
     # 2. Shell-aware Partition-of-Unity split between inner dynamic surface and rigid outer head
+    jaw_face_w = lbs_f64[faces, 2].mean(axis=1)
     front_skin_cand = ((face_max_w >= MIN_ACTIVE_FACE_VERTEX_WEIGHT) | is_eye_face) & (
         ~is_teeth_face
     )
     outward_cand = front_skin_cand & (f_orients[:, 2, 1] >= 0.08)
+    non_bridge_cand = outward_cand & ((jaw_face_w <= 0.25) | (jaw_face_w >= 0.70))
     front_skin_fids = (
-        np.where(outward_cand)[0].astype(np.int32) if np.any(outward_cand) else active_face_indices
+        np.where(non_bridge_cand)[0].astype(np.int32)
+        if np.any(non_bridge_cand)
+        else (
+            np.where(outward_cand)[0].astype(np.int32)
+            if np.any(outward_cand)
+            else active_face_indices
+        )
     )
 
     pos_f64 = cloud.positions_up.astype(np.float64)
+    stomion_coeffs = detect_p0_lip_stomion_curve(
+        positions_up=pos_f64,
+        dc=cloud.dc,
+        opacities=cloud.opacities,
+        v_neutral=v_neutral,
+        lbs_weights=lbs_f64,
+        anatomy=anatomy,
+    )
+    y_stom_all = evaluate_stomion_y(pos_f64[:, 0], float(anatomy.eye_mid[0]), stomion_coeffs)
+
     ftree = cKDTree(f_centers[front_skin_fids])
     _, nn_local = ftree.query(pos_f64)
     nearest_skin_fid = front_skin_fids[nn_local]
+
+    # Enforce strict upper-lip vs lower-lip jaw triangle consistency across y_stom(x)
+    upper_lip_cand = np.where(
+        outward_cand
+        & (jaw_face_w <= 0.25)
+        & (f_centers[:, 2] > anatomy.nose_tip_z - 0.022)
+        & (np.abs(f_centers[:, 0] - anatomy.eye_mid[0]) < 0.032)
+        & (f_centers[:, 1] > y_stom_all.mean() - 0.008)
+    )[0].astype(np.int32)
+    lower_lip_cand = np.where(
+        outward_cand
+        & (jaw_face_w >= 0.70)
+        & (f_centers[:, 2] > anatomy.nose_tip_z - 0.024)
+        & (np.abs(f_centers[:, 0] - anatomy.eye_mid[0]) < 0.032)
+        & (f_centers[:, 1] < y_stom_all.mean() + 0.008)
+    )[0].astype(np.int32)
+
+    lip_parting_zone = (
+        (np.abs(pos_f64[:, 0] - anatomy.eye_mid[0]) < 0.026)
+        & (np.abs(pos_f64[:, 1] - y_stom_all) < 0.015)
+        & (pos_f64[:, 2] > anatomy.nose_tip_z - 0.025)
+    )
+    if len(upper_lip_cand) > 0 and len(lower_lip_cand) > 0 and np.any(lip_parting_zone):
+        up_mask = lip_parting_zone & (pos_f64[:, 1] >= y_stom_all)
+        lo_mask = lip_parting_zone & (pos_f64[:, 1] < y_stom_all)
+        if np.any(up_mask):
+            _, nn_up = cKDTree(f_centers[upper_lip_cand]).query(pos_f64[up_mask])
+            nearest_skin_fid[up_mask] = upper_lip_cand[nn_up]
+        if np.any(lo_mask):
+            _, nn_lo = cKDTree(f_centers[lower_lip_cand]).query(pos_f64[lo_mask])
+            nearest_skin_fid[lo_mask] = lower_lip_cand[nn_lo]
+
     rel_all = pos_f64 - f_centers[nearest_skin_fid]
     lxyz_m_all = np.einsum("nji,nj->ni", f_orients[nearest_skin_fid], rel_all)
     noff_m_all = lxyz_m_all[:, 1]
@@ -691,8 +828,9 @@ def build_outer_shell_bundle(
         & (pos_f64[:, 1] > anatomy.chin_bottom_y + 0.012)
     )
     depth_floor = np.where(in_mouth_zone, -0.010, -0.0052)
+    tang_limit = np.where(lip_parting_zone, 0.0095, 0.0055)
     w_depth = smooth_step_cos((noff_m_all - (depth_floor - 0.003)) / 0.0035)
-    w_tang = 1.0 - smooth_step_cos((toff_m_all - 0.0055) / 0.0025)
+    w_tang = 1.0 - smooth_step_cos((toff_m_all - tang_limit) / 0.0025)
 
     p0_w_in = np.clip(evaluate_inner_face_weight(pos_f64, anatomy) * w_depth * w_tang, 0.0, 1.0)
     p0_w_out = 1.0 - p0_w_in
@@ -783,7 +921,7 @@ def build_outer_shell_bundle(
     outer_local_rot_wxyz = quats_wxyz_from_rotmats(r_local)
     outer_local_scale = (kept_scale.astype(np.float64) / s_sel[:, None]).astype(np.float32)
 
-    # 6. Biject inner P0 splats onto active inner FLAME triangles + seed teeth & uncovered triangles
+    # 6. Biject inner P0 splats onto active inner FLAME triangles + seed teeth & oral wall
     keep_in = eff_alpha_in >= MIN_OUTER_EFFECTIVE_OPACITY
     in_bind_p0 = nearest_skin_fid[keep_in].astype(np.int32)
     sf_in = np.maximum(f_scales[in_bind_p0], 1e-6)
@@ -791,9 +929,22 @@ def build_outer_shell_bundle(
     r_in_up = rotmats_from_quats_wxyz(cloud.quats_up_wxyz[keep_in].astype(np.float64))
     r_in_loc = np.einsum("nji,njk->nik", f_orients[in_bind_p0], r_in_up)
     in_local_rot_p0 = quats_wxyz_from_rotmats(r_in_loc)
-    in_local_scale_p0 = (cloud.scales_up[keep_in].astype(np.float64) / sf_in[:, None]).astype(
-        np.float32
+
+    scales_in_world = cloud.scales_up[keep_in].astype(np.float64).copy()
+    pos_in_f64 = pos_f64[keep_in]
+    y_stom_in = y_stom_all[keep_in]
+    rgb_in = np.clip(0.5 + SH0_C0 * cloud.dc[keep_in].astype(np.float64), 0.0, 1.0)
+    luma_in = 0.299 * rgb_in[:, 0] + 0.587 * rgb_in[:, 1] + 0.114 * rgb_in[:, 2]
+    on_dark_stomion = (
+        (np.abs(pos_in_f64[:, 0] - anatomy.eye_mid[0]) < 0.024)
+        & (np.abs(pos_in_f64[:, 1] - y_stom_in) < 0.0011)
+        & (pos_in_f64[:, 2] > anatomy.nose_tip_z - 0.022)
+        & (luma_in < 0.18)
     )
+    if np.any(on_dark_stomion):
+        scales_in_world[on_dark_stomion] = np.minimum(scales_in_world[on_dark_stomion], 0.00095)
+
+    in_local_scale_p0 = (scales_in_world / sf_in[:, None]).astype(np.float32)
     in_opacity_p0 = eff_alpha_in[keep_in].astype(np.float32)
     in_dc_p0 = cloud.dc[keep_in]
     in_sh_rest_p0 = cloud.sh_rest_cm[keep_in]
@@ -810,11 +961,15 @@ def build_outer_shell_bundle(
         0
     ].astype(np.int32)
     if len(front_teeth_fids) > 0:
-        ivory_dc = (
-            (np.array([0.82, 0.78, 0.73], dtype=np.float32) - 0.5) / np.float32(SH0_C0)
-        ).reshape(1, 3)
         n_t = len(front_teeth_fids)
         sf_t = np.maximum(f_scales[front_teeth_fids], 1e-5).astype(np.float32)
+        tc = f_centers[front_teeth_fids]
+        lat_shade = np.clip(1.0 - 0.30 * (np.abs(tc[:, 0] - anatomy.eye_mid[0]) / 0.022), 0.65, 1.0)
+        z_max_t = float(np.max(tc[:, 2]))
+        depth_shade = np.clip(1.0 - 0.28 * ((z_max_t - tc[:, 2]) / 0.016), 0.62, 1.0)
+        ao = (lat_shade * depth_shade).astype(np.float32)[:, None]
+        base_enamel = np.array([[0.76, 0.70, 0.63]], dtype=np.float32) * ao
+        teeth_dc = ((base_enamel - 0.5) / np.float32(SH0_C0)).astype(np.float32)
         for ox, oz in TEETH_SEED_BARY_OFFSETS:
             t_xyz = np.broadcast_to(np.array([ox, 0.0, oz], dtype=np.float32), (n_t, 3)).copy()
             t_rot = np.broadcast_to(
@@ -824,15 +979,49 @@ def build_outer_shell_bundle(
                 np.float32
             )
             t_op = np.full(n_t, TEETH_SEED_OPACITY, dtype=np.float32)
-            t_dc = np.broadcast_to(ivory_dc, (n_t, 3)).copy()
             t_rest = np.zeros((n_t, 45), dtype=np.float32)
             seed_xyz_list.append(t_xyz)
             seed_rot_list.append(t_rot)
             seed_scale_list.append(t_sc)
             seed_op_list.append(t_op)
-            seed_dc_list.append(t_dc)
+            seed_dc_list.append(teeth_dc.copy())
             seed_rest_list.append(t_rest)
             seed_bind_list.append(front_teeth_fids.copy())
+
+    # Seed dark shaded recessed inner oral-cavity wall behind teeth so open speech has zero hole
+    oral_wall_fids = np.where(
+        (~is_teeth_face)
+        & active_face_mask
+        & (np.abs(f_centers[:, 0] - anatomy.eye_mid[0]) < 0.026)
+        & (f_centers[:, 1] > float(stomion_coeffs[0]) - 0.016)
+        & (f_centers[:, 1] < float(stomion_coeffs[0]) + 0.016)
+        & (f_centers[:, 2] < anatomy.nose_tip_z - 0.022)
+        & (f_centers[:, 2] > anatomy.nose_tip_z - 0.045)
+    )[0].astype(np.int32)
+    if len(oral_wall_fids) > 0:
+        n_ow = len(oral_wall_fids)
+        sf_ow = np.maximum(f_scales[oral_wall_fids], 1e-5).astype(np.float32)
+        oral_wall_dc = (
+            (np.array([0.13, 0.060, 0.065], dtype=np.float32) - 0.5) / np.float32(SH0_C0)
+        ).reshape(1, 3)
+        for ox, oz in TEETH_SEED_BARY_OFFSETS:
+            ow_xyz = np.broadcast_to(np.array([ox, 0.0, oz], dtype=np.float32), (n_ow, 3)).copy()
+            ow_rot = np.broadcast_to(
+                np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_ow, 4)
+            ).copy()
+            ow_sc = np.repeat((ORAL_WALL_SEED_WORLD_SCALE_M / sf_ow)[:, None], 3, axis=1).astype(
+                np.float32
+            )
+            ow_op = np.full(n_ow, ORAL_WALL_SEED_OPACITY, dtype=np.float32)
+            ow_dc = np.broadcast_to(oral_wall_dc, (n_ow, 3)).copy()
+            ow_rest = np.zeros((n_ow, 45), dtype=np.float32)
+            seed_xyz_list.append(ow_xyz)
+            seed_rot_list.append(ow_rot)
+            seed_scale_list.append(ow_sc)
+            seed_op_list.append(ow_op)
+            seed_dc_list.append(ow_dc)
+            seed_rest_list.append(ow_rest)
+            seed_bind_list.append(oral_wall_fids.copy())
 
     covered_faces = np.unique(np.concatenate(seed_bind_list, axis=0))
     uncovered_fids = np.setdiff1d(active_face_indices, covered_faces, assume_unique=False).astype(

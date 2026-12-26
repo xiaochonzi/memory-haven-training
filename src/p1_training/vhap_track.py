@@ -205,6 +205,8 @@ def _build_subproc_env(paths: P1PipelinePaths) -> dict[str, str]:
 
 def run_save_only_tracker_cli() -> None:
     """Execute vendored VHAP ``GlobalTracker`` with save-only ``evaluate`` to prevent 1080p OOM."""
+    from typing import Any
+
     import tyro
 
     from vhap.config.base import BaseTrackingConfig
@@ -217,8 +219,33 @@ def run_save_only_tracker_cli() -> None:
         del make_visualization
         tracker.save_result(epoch=epoch)
 
+    orig_optimize_stage = tracker.optimize_stage
+
+    def _patched_optimize_stage(
+        stage: Any,
+        sample: Any = None,
+        dataloader: Any = None,
+        lr_scale: float = 1.0,
+    ) -> None:
+        # When rgb_sequential_tracking is set to 0 steps for speed, run fast 2D-landmark
+        # sequential tracking so per-frame jaw/lip speech articulation is accurately initialized.
+        if (
+            stage == "rgb_sequential_tracking"
+            and int(tracker.cfg.pipeline.rgb_sequential_tracking.num_steps) == 0
+        ):
+            orig_optimize_stage("lmk_sequential_tracking", sample=sample, lr_scale=lr_scale)
+            return
+        orig_optimize_stage(stage, sample=sample, dataloader=dataloader, lr_scale=lr_scale)
+
     tracker.evaluate = _save_only_evaluate
+    tracker.optimize_stage = _patched_optimize_stage
     tracker.optimize()
+    final_epochs = (
+        int(tracker.cfg.pipeline.rgb_global_tracking.num_epochs)
+        if tracker.cfg.exp.photometric
+        else int(tracker.cfg.pipeline.lmk_global_tracking.num_epochs)
+    )
+    tracker.save_result(epoch=final_epochs)
 
 
 if __name__ == "__main__":
