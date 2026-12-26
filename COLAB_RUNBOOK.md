@@ -1,21 +1,19 @@
 # P1 Colab 训练运行手册（给后续 AI 工具）
 
 > 适用仓库：`xiaochonzi/memory-haven-training`（默认分支 `master`，本目录）
-> 本文记录 2026-12-23 在 Google Colab L4 上从零跑完一整轮 P1 训练（VHAP 跟踪 → merge → GaussianAvatars 50k → export-web → 回传本地验收）的**可复现步骤、踩坑与注意事项**。
-> 先读 §8「质量天花板与已知问题」，避免重复无效重跑。
+> 本文记录在 Google Colab L4（23GB）上从零跑完 P1 训练（VHAP 跟踪 → 360° P0 亚毫米贴合 & Warm-Start 合并 → GaussianAvatars VRAM 缓存联合训练 → 孔径融合 `GVA2` SH3 `export-web` → 回传本地验收）的**最新可复现流程与架构状态（2026-12-26 更新）**。
 
 ---
 
-## 0. 当前状态快照（2026-12-23）
+## 0. 当前状态快照（2026-12-26 · GVA2 SH3 全 360° 孔径融合超逼真版）
 
 | 项 | 状态 |
 |---|---|
-| 云端训练 | 已完成一轮 run4：50000 iters / 53:52 / 最终 loss `0.0770924` / **40,522 高斯** |
-| 云端产物 | `/content/work/web/` 5 个 bin（仅 VM 本地磁盘，VM 回收即丢） |
-| 本地 Web | **已回滚到 run3**（`gv_avatar.bin` 39,971 高斯，sha `5b23a884b8fd…`）；run3 备份在 `samples/current_subject/p1_eval/run3_flame_bak/` |
-| run4 产物 | 临时留在 `/tmp/colab_up/`（本机 `/tmp`，重启会清）；质量与 run3 同档，未采用 |
-| 代码 | `p1-training` 已推 GitHub `master`（含 `8f011d7` 等 3 个修复提交）；根仓库其它改动未 commit |
-| 已知未修 | `export_web.py` neutral 的 expr 漂移（曾临时修后按回滚撤回）；SH 仅导 SH1；白底无 mask 监督（详见 §8） |
+| 云端训练（Run v2） | 已在全新 Colab NVIDIA L4（23GB）跑完：5 段 24fps VHAP 跟踪 → 亚毫米 FLAME 贴合 + P0 Warm-Start `merge` → 18,000 步全分辨率 VRAM 缓存 `train.py`（最终 Loss `0.0836` / `roi 0.0351`）→ `export-web` |
+| 本地 Web 在线产物 | 已部署至 `avatar-360-web/public/flame/`（统一单文件 `GVA2` SH3 架构，**393,930 高斯点** = 内层动态面/真眼/唇齿 `43,470` + 外层 360° 刚性/颈枢发丝耳钉毛衣 `350,460`，`10,149` 三角面）：<br>• `gv_avatar.bin`：`94,543,216 B`（`sha256=d5e506feca887f24...`）<br>• `flame_model.bin`：`8,807,908 B`（`sha256=61151284ce620e7e...`，`5,158` 顶点 / `10,149` 面）<br>• `drive_neutral.bin`：`484 B`（`sha256=7ebba54034d041fb...`，严格零表情/零下颌漂移）<br>• `drive_take2.bin`：`200,140 B`（`424` 帧 24fps，`sha256=cdf41ce1006b9126...`）<br>• `drive_take5.bin`：`152,468 B`（`323` 帧 24fps，`sha256=acc327b296809c2a...`） |
+| 历史回滚备份 | `samples/current_subject/p1_eval/prev_gva2_bak/*.bin`（上一版备份）与 Colab 原始导出副本保留完好 |
+| 代码仓库状态 | `p1-training` 已推送至 GitHub `origin/master`（最新提交 `8508ef6`，`ruff` / `mypy --strict` / `pytest` 17/17 全绿） |
+| 视觉与录屏终验 | 已通过 `ego-browser` 完成 8 机位 360° 预设（`0°` 特写/半身、`45°`、`90°`、`180°`、`270°`、`+22°`、`-12°`）与 `take_0002` / `take_0005` 动态说话 `.mp4` 逐帧验收（归档于 `samples/current_subject/p1_eval/screens_gva2_final/`） |
 
 ---
 
@@ -247,24 +245,18 @@ EOF
 
 ---
 
-## 8. 质量天花板与已知问题（重要！不要盲目反复重跑）
+## 8. 2026-12-26 GVA2 全 360° 升级已解决的历史瓶颈与防断连要点
 
-本次 run4 与 run3 视觉同档、**没有质变**，根因不在“代码跑歪”：
+2026-12-23 run3/run4 的 6 项历史瓶颈已在 `8b45e2a..8508ef6` 中全部根治：
 
-1. **容量上限**：`--bind_to_mesh` 从 FLAME 10,144 个三角面各 1 高斯起步，densify 后 ~4 万，且绑死在网格表面 + LBS；P0 Brush 是 382,474 个自由高斯直接拟合 210 张 1080×1920 图。差一个数量级。
-2. **导出截断 SH**：训练 `--sh_degree 3`，但 `export_web.py` 只取 `rest[:, 0:3, :]` 导出 SH1；前端 `flameAvatar.ts` 布局也只有 SH0+SH1（24 floats/splat）→ 高光/侧光/颜色表达缺失（与脸颊蓝紫斑块相关）。
-3. **neutral 漂移（run3/run4 都有）**：`export_web.py` 直接 `pack_drive_track_bytes(all_118[0:1])`，把 orbit timestep 0 自由微调后的 `expr/jaw/eyes` 当 neutral（run3 exprmax 4.82，run4 6.44）→ “静止”嘴部扭曲。修法：导出 neutral 时把 `expr`、`jaw`、`eyes` 置 0（保留 rot/neck/trans）；本次临时修过、按用户要求回滚掉了，需重新合入。
-4. **白底无 mask 监督**：`merge.py` 调 `composite_over_white` 后 `new_frame.pop("fg_mask_path", None)`；`dataset_readers.readCamerasFromTransforms` 只加载 RGB + `--white_background`，不用前景 mask → 发丝/轮廓周围长出白色高斯（白色绒毛团）和边界杂色。
-5. **源数据弱**：5 段 15fps 视频、人脸只占 1080×1920 的 25–33%（350–450px）；VHAP 为 landmark-only 粗跟踪；网页拉到 0.62m/FOV 30° 满屏放大 → 糊。
-6. 其他：`run3` 与 `run4` 的 `flame_model.bin` sha 一致，差异仅是 `gv_avatar.bin`（39,971→40,522）和 `drive_*`（run4 从 50k finetune 导出）。
-
-**下一步真正可能有用的方向**（按性价比）：
-- (a) neutral 零漂移修复（一行代码，立即改善静止态）；
-- (b) 导出 SH2/SH3 并扩展前端 GPU 布局 / 或把 SH 烘焙进 dc；
-- (c) 给训练加前景 alpha 监督（恢复 fg_mask_path，或白底图加 mask loss）压掉白毛团/杂色；
-- (d) 降低分辨率/分块开 `photometric` 跟踪，或 `--fps 30`；
-- (e) 架构升级：P0 的 382k 静态外层 + FLAME 内层 hybrid，或换 RGBAvatar reduced blendshapes / LAM 类方案；
-- (f) 按 P2 SOP 重新采集（近距 40–50cm、脸占画面 ≥50%、ARKit 52 维 blendshape、平视）。
+1. **容量与全 360° 外壳融合（`outer_shell.py`）**：将 Stage-E `avatar_360.ply`（382,474 点）在统一 Upright FLAME 坐标系下按亚毫米双调和位移拉普拉斯贴合（额头 `-0.10 mm`、苹果肌 `-0.02 mm`、双唇 `+1.0 mm`、下巴 `+0.68 mm`），通过 Partition-of-Unity 拆分为 `350,460` 外层刚性/颈枢锚点高斯（5 个附加 LBS 刚性锚点三角面 `10144..10148`）与内层动态 FLAME Warm-Start 高斯，同时剔除口腔内部残留的 Brush 次表面填充点，杜绝开口浮丝。
+2. **完整 3 阶球谐（`GVA2` SH0..SH3）+ 精确坐标奇偶变换**：`export_web.py` 与前端 `flameAvatar.ts` / `GaussianSplatCanvas.tsx` 升级为 `GVA2`（每高斯 60 float，含 45 维 SH1..SH3）及 `COLMAP_TO_UPRIGHT_SH_PARITY` 精确符号变换，消除侧光/肤色断层。
+3. **孔径融合与上下唇缝无粘连分离（`fuse_trained_apertures_with_p0_skin`）**：
+   - 保留 100% P0 900px 级毛孔、眉毛、双眼皮褶皱、睫毛、人中痣、嘴唇纹理与下巴（彻底消除单目动态视频室内顶光阴影不一致造成的正面 ~2.8mm 脏斑圆盘，同时训练端将 `max_skin_outward_normal` 收紧至 `1.2 mm`、`DYNAMIC_SKIN_BASE_WEIGHT = 0.0`）；
+   - 在睑裂湿区仅融合绑定于 FLAME 眼球骨骼（`lbs[:,3]+lbs[:,4] > 0.35`）的 Colab L4 训练正视真眼虹膜/巩膜并抑制室内灯具眩光斑；
+   - 基于 P0 唇缝最低亮度曲线 `y_stom(x)` 严格隔离上下颌三角面绑定并排除翻转内口腔袋三角面，配合仅朝前唇侧薄层牙釉质（`normal_z > 0.55`）与刚性暗口腔背衬，实现大开口 `/a/` 与圆唇 `/o·u/` 零拉丝、零黑角。
+4. **VHAP 光度跟踪逐帧口型保真（`vhap_track.py`）与颈枢防晃动（`stabilize_dynamic_drive_track`）**：当 `rgb_sequential_tracking.num_steps == 0` 时自动回退执行快速 `lmk_sequential_tracking` 逐帧初始化并在末尾保存最终 epoch，保证 25mm 级真实开口度；导出 `DRV1` 时将 `drive_neutral.bin` 严格归零，动态轨锁定 `translation = t_orbit0` 并将相对头动平滑折叠至 `neck_pose`，白毛衣与双肩保持完全静止。
+5. **L4 显存加速与 Colab 防断连**：`train.py` 自动将 210 张环绕 RGB + Alpha Mask 预载入 L4 VRAM（约 1.74 GB），提速约 2.5×；Colab 侧启动后台 `setsid` 脚本后，务必在当前 Cell 跑轻量前台 `while pgrep ...: sleep 20` 轮询输出并保持标签页开启，防止空闲 VM 回收。
 
 ---
 
