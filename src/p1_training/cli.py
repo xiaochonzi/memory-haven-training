@@ -11,8 +11,10 @@ from p1_training.enums import FlameAssetSource, PipelineStage, TrackingConst, Tr
 from p1_training.export_web import export_web_bundle
 from p1_training.merge import merge_orbit_and_dynamic_takes
 from p1_training.paths import (
+    DEFAULT_APPEARANCE_ORBIT_DIR,
     DEFAULT_FACE_DYNAMIC_DIR,
     DEFAULT_ORBIT_DIR,
+    DEFAULT_ORBIT_WORKSPACE_DIR,
     DEFAULT_OUTER_PLY_PATH,
     DEFAULT_WEB_FLAME_DIR,
     DEFAULT_WORK_DIR,
@@ -37,10 +39,22 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Pipeline stage to execute.",
     )
     parser.add_argument(
+        "--appearance-orbit-dir",
+        type=Path,
+        default=DEFAULT_APPEARANCE_ORBIT_DIR,
+        help="Raw iPhone 3-ring orbit capture directory (samples/<subject>/appearance_orbit).",
+    )
+    parser.add_argument(
+        "--orbit-workspace-dir",
+        type=Path,
+        default=DEFAULT_ORBIT_WORKSPACE_DIR,
+        help="Output workspace for --stage orbit-build (dataset_207_colmap + brush_export).",
+    )
+    parser.add_argument(
         "--orbit-dir",
         type=Path,
         default=DEFAULT_ORBIT_DIR,
-        help="Subject Stage A-F orbit dataset directory (dataset_207_colmap).",
+        help="Reconstructed orbit dataset directory (dataset_207_colmap).",
     )
     parser.add_argument(
         "--face-dynamic-dir",
@@ -152,10 +166,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(status.model_dump_json(indent=2))
         return
 
-    if selected_stage == PipelineStage.SERVE_SPEECH:
-        from p1_training.speech_server import run_speech_server
+    if selected_stage == PipelineStage.ORBIT_BUILD:
+        from p1_training.orbit.pipeline import (
+            default_orbit_paths,
+            run_orbit_reconstruction_pipeline,
+        )
 
-        run_speech_server(web_flame_dir=paths.web_out_dir)
+        orbit_paths = default_orbit_paths(
+            samples_orbit_dir=args.appearance_orbit_dir,
+            orbit_workspace_dir=args.orbit_workspace_dir,
+            static_ply_output_path=outer_ply or DEFAULT_OUTER_PLY_PATH,
+        )
+        orbit_summary = run_orbit_reconstruction_pipeline(paths=orbit_paths)
+        print(orbit_summary.model_dump_json(indent=2))
         return
 
     stages: list[PipelineStage] = (

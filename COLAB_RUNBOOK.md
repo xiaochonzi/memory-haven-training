@@ -18,8 +18,9 @@
 
 ## 1. 原理与阶段（`p1-train` 一条命令串起来）
 
-`uv run` 入口：`p1-train --stage {fetch-assets,track,export,merge,train,export-web,all}`
+`uv run` 入口：`p1-train --stage {orbit-build,fetch-assets,track,export,merge,train,export-web,all}`
 
+0. **`orbit-build`**（可选，首次对新人物三环绕视频在 Mac 本地执行）：调用内嵌 `p1_training.orbit`（融合原静态 360° 重建 Stage A–E + 纯静态多视角 FLAME 贴合），由 `appearance_orbit` 生成 `dataset_207_colmap/`、`transforms_train.json`、`flame_param/00000.npz` 与 `brush_export/raw_avatar_360.ply`（默认归档于 `samples/current_subject/orbit_360/`）。
 1. **`fetch-assets`**：从 HuggingFace `3DAIGC/LAM-assets`（或 ModelScope `Damo_XR_Lab/LAM-assets`）下载 `LAM_human_model.tar`，抽出 `flame2023.pkl`（53MB）+ `FLAME_masks.pkl` 到 `assets/flame/`。
 2. **`track`**：对 `face_dynamic/takes/take_XXXX/video.mp4` 按 `--fps`（默认 15）抽帧 → RVM ResNet50 抠图 → 调内嵌 `vhap` 跑 STAR 68 点 landmark（`njobs=4`）+ landmark-only FLAME 优化（`--exp.no-photometric`，`GlobalTracker.evaluate` 被改成只 `save_result`，避免 1080p 可视化 OOM）。
 3. **`export`**：`python -m vhap.export_as_nerf_dataset --background-color white` 导出每段 take 的 `transforms.json` + `flame_param/*.npz` + 白底图。
@@ -60,7 +61,7 @@
 ## 3. 数据准备与上传（本机 → Colab，~180MB / ~8 分钟）
 
 ### 3.1 本机所需原始数据
-- orbit 数据集：`avatar-360-preprocess/workspace/dataset_207_colmap/`（至少需要 `transforms_train.json`、`images/frame_*.png`（RGBA）、`masks/mask_*.png`、`flame_param/00000.npz`）
+- orbit 数据集：`samples/current_subject/orbit_360/dataset_207_colmap/`（由 `p1-train --stage orbit-build` 生成；至少需要 `transforms_train.json`、`images/frame_*.png`（RGBA）、`masks/mask_*.png`、`flame_param/00000.npz`）
 - 动态视频：`samples/current_subject/face_dynamic/takes/take_0001..0005/video.mp4`（原始 1920×1080 HEVC 等）
 
 ### 3.2 打精简包（本次实际做法）
@@ -275,23 +276,23 @@ EOF
 
 ---
 
-## 10. 本地任意新语音 → FLAME 118D 实时推理服务（`p1-speech-server`）
+## 10. 本地任意新语音 → FLAME 118D 实时推理服务（独立项目 `avatar-speech-driver/`）
 
-Colab 训练并导出 `flame_model.bin` + `gv_avatar.bin` + `drive_neutral.bin` 到 `avatar-360-web/public/flame/` 后，**任意新语音驱动无需依赖 Colab**，直接在本机 Mac（Apple Silicon `MPS` 加速，9 秒语音耗时约 `0.8–1.3s`）运行：
+Colab 训练并导出 `flame_model.bin` + `gv_avatar.bin` + `drive_neutral.bin` 到 `avatar-360-web/public/flame/` 后，**任意新语音驱动已独立拆分为 `../avatar-speech-driver/` 项目**（与 `p1-training/` 零代码依赖），直接在本机 Mac（Apple Silicon `MPS` 加速，9 秒语音耗时约 `0.8–1.3s`）运行：
 
 ```bash
-# 1. 安装本地语音推理依赖（首次执行一次）
-cd /Users/stone/亲人回忆/p1-training
-uv sync --extra dev --extra speech-runtime
+# 1. 安装依赖（首次执行一次）
+cd /Users/stone/亲人回忆/avatar-speech-driver
+uv sync --extra dev
 
 # 2.（可选）为 public/speech/*.wav 预烘焙即点即播 DRV1 预设与 speech_manifest.json
-uv run p1-speech-server --prebake-only
+uv run avatar-speech-server --prebake-only
 
-# 3. 启动本地 Audio-to-FLAME FastAPI 服务（127.0.0.1:8788，由 Vite 自动同源代理 /api/flame-speech）
-uv run p1-speech-server --host 127.0.0.1 --port 8788
+# 3. 启动独立 Audio-to-FLAME FastAPI 服务（127.0.0.1:8788，由 Vite 自动同源代理 /api/flame-speech）
+uv run avatar-speech-server --host 127.0.0.1 --port 8788
 ```
 
-- **通用免手调机制（`src/p1_training/audio_to_flame.py`）**：
+- **通用免手调机制（`avatar-speech-driver/src/avatar_speech_driver/engine.py`）**：
   - 自动解析 `flame_model.bin`（FLAME-2023）并建立 **FLAME-2020 → FLAME-2023 唇面加权 3D 顶点岭回归投影矩阵 `T_2020_to_2023`**（唇部 3D 误差 `0.29 mm`，消除两代 FLAME PCA 基底旋转/反号导致的 `2.35 mm` 撇嘴失真）；
   - 自动从已部署的 `drive_neutral.bin` 与 `drive_take*.bin` 提取闭嘴静息零位、正视视线角（`+3.73°`）、本人开口分布（`p95 / max jaw`）与个性化 `(50, 106)` `ARTalk` `style_motion`；
   - 纯拓扑求解零串扰自然眨眼、温情微笑与挑眉基向量，并在静音停顿帧精确收敛至 `drive_neutral.bin`。

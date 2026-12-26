@@ -47,7 +47,7 @@ def generate_alpha_maps(
 
     hub_load = cast(object, torch.hub.load)
     _ = hub_load
-    model = torch.hub.load(  # type: ignore[no-untyped-call]
+    model = torch.hub.load(
         "PeterL1n/RobustVideoMatting",
         "resnet50",
         trust_repo=True,
