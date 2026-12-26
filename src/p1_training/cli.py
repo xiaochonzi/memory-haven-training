@@ -91,8 +91,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--photometric",
-        action="store_true",
-        help="Enable VHAP photometric tracking (off by default for Colab 22GB VRAM parity).",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable two-stage coarse-to-fine landmark + photometric tracking (default: True).",
     )
     parser.add_argument(
         "--iterations",

@@ -8,15 +8,15 @@ import numpy as np
 
 from p1_training.enums import FlameTopologyConst, OuterShellConst, WebBinaryMagic
 from p1_training.export_web import (
-    evaluate_wet_palpebral_aperture_weight,
-    fuse_trained_apertures_with_p0_skin,
+    MAX_EYES_POSE_RAD,
+    MAX_NECK_NOD_RAD,
+    derive_calm_frontal_neutral_row,
     pack_drive_track_bytes,
     pack_flame_model_bytes,
     pack_gv_avatar_bytes,
     resample_drive_track_118,
     stabilize_dynamic_drive_track,
 )
-from p1_training.outer_shell import OuterShellBundle
 from p1_training.paths import DEFAULT_WEB_FLAME_DIR
 
 
@@ -102,98 +102,41 @@ def test_live_web_flame_binaries_match_exporter_layout() -> None:
             assert len(raw) == 12 + t_count * stride * 4
 
 
-def test_stabilize_dynamic_drive_track_locks_translation_and_bounds_nod() -> None:
-    """Neck-pivot stabilization must zero global rotation, lock translation, and bound neck nod."""
+def test_stabilize_dynamic_drive_track_locks_translation_and_centers_gaze() -> None:
+    """Neck-pivot stabilization must zero global rotation, lock translation, and center gaze."""
     rng = np.random.default_rng(123)
     raw = rng.normal(scale=0.35, size=(40, int(FlameTopologyConst.DRIVE_STRIDE))).astype(np.float32)
+    # Add constant camera-offset bias to eyes_pose; stabilization must remove median gaze bias
+    raw[:, 109:115] += 0.25
     t0 = np.array([-0.00015, 0.01487, 0.03864], dtype=np.float32)
     stab = stabilize_dynamic_drive_track(raw, t0)
 
     assert stab.shape == raw.shape
     np.testing.assert_allclose(stab[:, 100:103], 0.0, atol=1e-7)
     np.testing.assert_allclose(stab[:, 115:118], np.broadcast_to(t0, (40, 3)), atol=1e-6)
-    assert float(np.max(np.abs(stab[:, 103:106]))) <= 0.115 + 1e-6
-    assert float(np.max(np.abs(stab[:, 109:115]))) <= 0.10 + 1e-6
+    assert float(np.max(np.abs(stab[:, 103:106]))) <= MAX_NECK_NOD_RAD + 1e-6
+    assert float(np.max(np.abs(stab[:, 109:115]))) <= MAX_EYES_POSE_RAD + 1e-6
+    assert abs(float(np.mean(stab[:, 109]))) < 0.03
 
 
-def test_resample_drive_track_and_aperture_fusion_rejects_skin_blotches() -> None:
-    """Aperture fusion must keep trained wet-eye/teeth splats while rejecting skin blotch clones."""
-    src_track = np.zeros((10, int(FlameTopologyConst.DRIVE_STRIDE)), dtype=np.float32)
+def test_resample_and_calm_frontal_neutral_derivation() -> None:
+    """Resampling and neutral rest state derivation must keep jaw/eyes zeroed at rest."""
+    stride = int(FlameTopologyConst.DRIVE_STRIDE)
+    src_track = np.zeros((10, stride), dtype=np.float32)
     src_track[:, 106] = np.linspace(0.0, 0.18, 10, dtype=np.float32)
     up_track = resample_drive_track_118(src_track, 19)
-    assert up_track.shape == (19, int(FlameTopologyConst.DRIVE_STRIDE))
+    assert up_track.shape == (19, stride)
     assert np.isclose(float(up_track[0, 106]), 0.0, atol=1e-6)
     assert np.isclose(float(up_track[-1, 106]), 0.18, atol=1e-6)
 
-    le = np.array([0.033, 0.039, 0.063], dtype=np.float64)
-    re = np.array([-0.033, 0.037, 0.063], dtype=np.float64)
-    pts = np.array(
-        [
-            [0.033, 0.0378, 0.0745],  # Inside left wet palpebral slit
-            [0.000, -0.0550, 0.0880],  # Chin skin (must be 0.0)
-            [0.000, 0.0500, 0.0950],  # Glabella skin (must be 0.0)
-        ],
-        dtype=np.float64,
-    )
-    w_tot, w_l, w_r = evaluate_wet_palpebral_aperture_weight(pts, le, re)
-    assert float(w_tot[0]) > 0.95
-    assert float(w_l[0]) > 0.95 and float(w_r[0]) == 0.0
-    assert float(w_tot[1]) == 0.0 and float(w_tot[2]) == 0.0
-
-    # Build minimal 2-triangle mesh: face 0 on chin skin, face 1 inside left wet eye slit
-    v_world = np.zeros((6, 3), dtype=np.float64)
-    v_world[0:3] = np.array([[0.0, -0.055, 0.088], [0.004, -0.055, 0.088], [0.0, -0.051, 0.088]])
-    v_world[3:6] = np.array(
-        [[0.032, 0.0378, 0.0745], [0.034, 0.0378, 0.0745], [0.032, 0.0388, 0.0745]]
-    )
-    base_faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
-
-    empty_f32 = np.zeros((0, 3), dtype=np.float32)
-    bundle = OuterShellBundle(
-        outer_pos_up=empty_f32,
-        outer_quat_up_wxyz=np.zeros((0, 4), dtype=np.float32),
-        outer_scale_up=empty_f32,
-        outer_opacity=np.zeros((0,), dtype=np.float32),
-        outer_dc=empty_f32,
-        outer_sh_rest_cm=np.zeros((0, 45), dtype=np.float32),
-        outer_head_weight=np.zeros((0,), dtype=np.float32),
-        outer_local_xyz=empty_f32,
-        outer_local_rot_wxyz=np.zeros((0, 4), dtype=np.float32),
-        outer_local_scale=empty_f32,
-        outer_binding=np.zeros((0,), dtype=np.int32),
-        anchor_v_shaped=np.zeros((15, 3), dtype=np.float32),
-        anchor_lbs_weights=np.zeros((15, 5), dtype=np.float32),
-        anchor_faces=np.zeros((5, 3), dtype=np.int32),
-        active_face_indices=np.array([0, 1], dtype=np.int32),
-        vertex_inner_weights=np.ones((6,), dtype=np.float32),
-        neck_pivot_world=np.zeros((3,), dtype=np.float32),
-        left_eye_world=le.astype(np.float32),
-        right_eye_world=re.astype(np.float32),
-        inner_local_xyz=np.zeros((2, 3), dtype=np.float32),
-        inner_local_rot_wxyz=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (2, 1)),
-        inner_local_scale=np.full((2, 3), 0.25, dtype=np.float32),
-        inner_opacity=np.array([0.90, 0.85], dtype=np.float32),
-        inner_dc=np.array([[0.8, 0.7, 0.6], [0.2, 0.2, 0.2]], dtype=np.float32),
-        inner_sh_rest_cm=np.zeros((2, 45), dtype=np.float32),
-        inner_binding=np.array([0, 1], dtype=np.int32),
-        eye_region_face_mask=np.array([False, True], dtype=np.bool_),
-    )
-
-    # Trained splat 0 is a chin blotch clone (face 0); trained splat 1 is centered wet iris (face 1)
-    fused_xyz, _, _, _, fused_dc, _, fused_bind = fuse_trained_apertures_with_p0_skin(
-        trained_local_xyz=np.zeros((2, 3), dtype=np.float32),
-        trained_local_rot_wxyz=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (2, 1)),
-        trained_local_scale=np.full((2, 3), 0.25, dtype=np.float32),
-        trained_opacity=np.array([0.85, 0.92], dtype=np.float32),
-        trained_dc=np.array([[-1.2, -1.2, -1.2], [-0.9, -0.9, -0.9]], dtype=np.float32),
-        trained_sh_rest_cm=np.zeros((2, 45), dtype=np.float32),
-        trained_binding=np.array([0, 1], dtype=np.int32),
-        outer_bundle=bundle,
-        v_neutral_world=v_world,
-        base_faces=base_faces,
-    )
-    assert len(fused_xyz) == 2
-    # Chin face (0) must come exclusively from P0 bundle ([0.8, 0.7, 0.6]), rejecting dark blotch!
-    chin_idx = np.where(fused_bind == 0)[0]
-    assert len(chin_idx) == 1
-    np.testing.assert_allclose(fused_dc[chin_idx[0]], [0.8, 0.7, 0.6], atol=1e-6)
+    all_118 = np.zeros((25, stride), dtype=np.float32)
+    all_118[1:, 0] = 0.6  # subtle alert baseline expr[0]
+    all_118[1:, 106] = np.linspace(0.0, 0.20, 24, dtype=np.float32)
+    all_118[0, 109] = 0.15  # off-gaze orbit timestep 0
+    t0 = np.array([0.001, 0.014, 0.038], dtype=np.float32)
+    neutral = derive_calm_frontal_neutral_row(all_118, t0, start_dynamic_ts=1)
+    assert neutral.shape == (1, stride)
+    # Jaw, neck, rotation, and eyes_pose at neutral rest must be strictly 0.0 (straight-ahead!)
+    np.testing.assert_allclose(neutral[0, 100:115], 0.0, atol=1e-7)
+    np.testing.assert_allclose(neutral[0, 115:118], t0, atol=1e-7)
+    assert np.isclose(float(neutral[0, 0]), 0.35 * 0.6, atol=1e-5)

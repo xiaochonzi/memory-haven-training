@@ -20,11 +20,16 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 
 from arguments import ModelParams, OptimizationParams, PipelineParams
-from gaussian_renderer import OuterShellCoRasterState, network_gui, render
+from gaussian_renderer import (
+    OuterShellCoRasterState,
+    SequenceLightingAdapter,
+    network_gui,
+    render,
+)
 from lpipsPyTorch import lpips
 from mesh_renderer import NVDiffRenderer
 from scene import CameraDataset, FlameGaussianModel, GaussianModel, Scene
@@ -40,8 +45,8 @@ except ImportError:
     TENSORBOARD_FOUND = False
 
 ORBIT_SAMPLE_PROBABILITY = 0.50
-ORBIT_IRIS_SOFT_FLOOR = 0.02
-DYNAMIC_SKIN_BASE_WEIGHT = 0.0
+ORBIT_IRIS_SOFT_FLOOR = 0.28
+DYNAMIC_SKIN_BASE_WEIGHT = 0.12
 MAX_INNER_SPLATS = 90_000
 _COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
@@ -278,13 +283,43 @@ def training(
     orbit_cams = [c for c in all_train_cams if getattr(c, "timestep", None) == 0]
     dynamic_cams = [c for c in all_train_cams if getattr(c, "timestep", 0) != 0]
 
+    max_take_idx = 0
+    for cam_item in all_train_cams:
+        rm = getattr(cam_item, "roi_meta", None)
+        if isinstance(rm, dict) and rm.get("take_index") is not None:
+            max_take_idx = max(max_take_idx, int(rm["take_index"]))
+
+    lighting_adapter = None
+    lighting_optimizer = None
+    if max_take_idx >= 1:
+        lighting_adapter = SequenceLightingAdapter(max_take_idx + 1).cuda()
+        lighting_optimizer = torch.optim.Adam(lighting_adapter.parameters(), lr=1.5e-3)
+        print(
+            f"[LightingAdapter] Enabled differentiable per-take color & 3D-normal shading "
+            f"adapter across {max_take_idx} dynamic sequences"
+        )
+
     use_balanced_sampling = len(orbit_cams) > 0 and len(dynamic_cams) > 0
     orbit_vram_cached = False
     if use_balanced_sampling:
+        dyn_weights = [
+            max(
+                0.2,
+                float(getattr(c, "roi_meta", {}).get("sample_weight", 1.0))
+                if isinstance(getattr(c, "roi_meta", None), dict)
+                else 1.0,
+            )
+            for c in dynamic_cams
+        ]
+        dyn_sampler = WeightedRandomSampler(
+            weights=torch.as_tensor(dyn_weights, dtype=torch.double),
+            num_samples=len(dynamic_cams),
+            replacement=True,
+        )
         print(
-            f"[Sampler] Balanced sampling enabled: {len(orbit_cams)} orbit views "
-            f"({int(ORBIT_SAMPLE_PROBABILITY * 100)}%) + {len(dynamic_cams)} dynamic frames "
-            f"({int((1.0 - ORBIT_SAMPLE_PROBABILITY) * 100)}%)"
+            f"[Sampler] Balanced + kinematic importance sampling enabled: {len(orbit_cams)} orbit "
+            f"views ({int(ORBIT_SAMPLE_PROBABILITY * 100)}%) + {len(dynamic_cams)} dynamic frames "
+            f"(weight range [{min(dyn_weights):.2f}, {max(dyn_weights):.2f}])"
         )
         orbit_vram_cached = _preload_orbit_cameras_to_gpu(orbit_cams)
         if orbit_vram_cached:
@@ -303,7 +338,7 @@ def training(
         loader_dynamic = DataLoader(
             CameraDataset(dynamic_cams),
             batch_size=None,
-            shuffle=True,
+            sampler=dyn_sampler,
             num_workers=4,
             pin_memory=True,
             persistent_workers=True,
@@ -421,7 +456,12 @@ def training(
             torch.rand(3, dtype=torch.float32, device="cuda") if has_fg_mask else background
         )
         render_pkg = render(
-            viewpoint_cam, gaussians, pipe, bg_iter, outer_shell=outer_shell
+            viewpoint_cam,
+            gaussians,
+            pipe,
+            bg_iter,
+            outer_shell=outer_shell,
+            lighting_adapter=lighting_adapter,
         )
         image = render_pkg["render"]
         viewspace_point_tensor = render_pkg["viewspace_points"]
@@ -528,16 +568,25 @@ def training(
             if opt.lambda_laplacian != 0:
                 losses["lap"] = gaussians.compute_laplacian_loss() * opt.lambda_laplacian
 
+            if gaussians.flame_param is not None and "eyes_pose" in gaussians.flame_param:
+                ep_ts = gaussians.flame_param["eyes_pose"][[viewpoint_cam.timestep]]
+                losses["gaze_conj"] = 2e-3 * (ep_ts[:, :3] - ep_ts[:, 3:6]).pow(2).mean()
+
+        if lighting_adapter is not None and isinstance(roi_meta, dict):
+            t_seq_i = int(roi_meta.get("take_index", 0) or 0)
+            if t_seq_i >= 1:
+                losses["light_reg"] = lighting_adapter.regularization_loss(t_seq_i)
+
         losses["total"] = sum([v for _, v in losses.items()])
         losses["total"].backward()
 
-        # Strictly lock canonical orbit timestep 0 FLAME pose/expression so it never drifts vs P0
+        # Lock canonical orbit timestep 0 skull/jaw/expression so outer-shell seam stays rigid,
+        # while allowing eyes_pose[0] (3D eyeball rotation J_3, J_4) to optimize freely!
         if gaussians.binding is not None and gaussians.flame_param is not None:
             for _param_key in (
                 "rotation",
                 "neck_pose",
                 "jaw_pose",
-                "eyes_pose",
                 "translation",
                 "expr",
             ):
@@ -608,6 +657,9 @@ def training(
             if iteration < opt.iterations:
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none=True)
+                if lighting_optimizer is not None:
+                    lighting_optimizer.step()
+                    lighting_optimizer.zero_grad(set_to_none=True)
                 if hasattr(gaussians, "apply_metric_safety_clamps"):
                     gaussians.apply_metric_safety_clamps()
 

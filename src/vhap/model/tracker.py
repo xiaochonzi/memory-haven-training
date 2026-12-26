@@ -1524,7 +1524,7 @@ class GlobalTracker(FlameTracker):
         t_src = timesteps[-1]
         for s in range(timestep_stride):
             t_tgt = t_src + s + 1
-            if t_tgt < self.n_timesteps - 1:
+            if t_tgt < self.n_timesteps:
                 self.translation[t_tgt].data.copy_(self.translation[t_src])
                 self.rotation[t_tgt].data.copy_(self.rotation[t_src])
                 self.neck_pose[t_tgt].data.copy_(self.neck_pose[t_src])

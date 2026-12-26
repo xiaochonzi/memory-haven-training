@@ -1,9 +1,9 @@
-"""Export trained GaussianAvatars checkpoint to WebGL2 FLAME binary assets (GVA2 / FLM1 / DRV1).
+"""Export end-to-end trained GaussianAvatars checkpoint to WebGL2 FLAME binaries (GVA2/FLM1/DRV1).
 
-When ``outer_shell.npz`` is present under ``paths.merged_dir``, exports a SINGLE unified 360-degree
-photorealistic ``gv_avatar.bin`` (``GVA2``) and extended ``flame_model.bin`` (``FLM1``) fusing the
-co-rasterized inner dynamic FLAME Gaussians with the P0 360-degree hair/bun/ears/sweater outer
-shell, plus neck-pivot-stabilized ``drive_*.bin`` (``DRV1``) tracks with zero torso bobbing.
+Exports the genuine end-to-end GPU-trained inner FLAME Gaussians (eyeballs, eyelids, lips, teeth,
+oral mucosa, and inner facial skin) co-rasterized with the P0 360-degree outer shell into a single
+unified ``gv_avatar.bin`` (``GVA2`` SH3) and extended ``flame_model.bin`` (``FLM1``), with zero
+post-hoc hole-punching or synthetic teeth overlays.
 """
 
 from __future__ import annotations
@@ -28,12 +28,9 @@ from p1_training.enums import (
     WebBinaryMagic,
 )
 from p1_training.outer_shell import (
-    PROCEDURAL_TEETH_START_VID,
-    SH0_C0,
     OuterShellBundle,
     compute_triangle_frames,
     load_outer_shell_npz,
-    smooth_step_cos,
 )
 from p1_training.schemas import MergeManifest, P1PipelinePaths, WebExportSummary
 
@@ -42,23 +39,16 @@ LEGACY_WEB_TAKE_FILENAMES: dict[str, str] = {
     "take_0005": "drive_take5.bin",
 }
 
-MAX_EXPORT_INNER_OPACITY_FLOOR: float = 0.008
 MIN_EXPORT_INNER_OPACITY: float = 0.008
-MAX_EXPORT_WORLD_SCALE_M: float = 0.0024
-MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0022
-MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0014
+MAX_EXPORT_WORLD_SCALE_M: float = 0.0028
+MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0020
+MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0012
 MAX_EXPORT_SKIN_OUTWARD_NORMAL_M: float = 0.0014
-MAX_EXPORT_INWARD_NORMAL_M: float = -0.0110
+MAX_EXPORT_INWARD_NORMAL_M: float = -0.0140
 MAX_EXPORT_TANGENTIAL_M: float = 0.0075
 NECK_NOD_DAMPING: float = 0.55
 MAX_NECK_NOD_RAD: float = 0.115
-MAX_EYES_POSE_RAD: float = 0.10
-
-PALPEBRAL_SLIT_Y_OFFSET_M: float = -0.0006
-PALPEBRAL_SLIT_HALF_WIDTH_M: float = 0.0086
-PALPEBRAL_SLIT_HALF_HEIGHT_M: float = 0.0028
-IRIS_GLARE_SUPPRESS_RADIUS_M: float = 0.0044
-EYEBALL_FACE_WEIGHT_MIN: float = 0.35
+MAX_EYES_POSE_RAD: float = 0.085
 
 
 def pack_flame_model_bytes(
@@ -180,9 +170,8 @@ def stabilize_dynamic_drive_track(
 ) -> NDArray[np.float32]:
     """Anchor a dynamic speech track to the canonical neck pivot with zero torso bobbing.
 
-    Folds relative conversational head orientation ``R_mean^T @ (R_rot(t) @ R_neck(t))`` cleanly
-    into ``neck_pose`` while locking ``rotation = [0, 0, 0]`` and ``translation = t_orbit0``, and
-    applies light temporal de-jittering preserving crisp bilabial and jaw peaks.
+    Preserves 100% crisp jaw opening and lip phoneme peaks, folds relative conversational head nod
+    into ``neck_pose``, and centers mean ``eyes_pose`` around straight-ahead viewer eye contact.
     """
     n_frames = int(raw_frames_118.shape[0])
     if n_frames == 0:
@@ -198,7 +187,6 @@ def stabilize_dynamic_drive_track(
     r_neck = Rotation.from_rotvec(neck_slice).as_matrix()
     r_head = np.einsum("nij,njk->nik", r_rot, r_neck)
 
-    # Geodesic chordal mean orientation on SO(3) via SVD projection
     mean_mat = r_head.mean(axis=0)
     u_mat, _, vt_mat = np.linalg.svd(mean_mat)
     r_mean = u_mat @ vt_mat
@@ -213,10 +201,11 @@ def stabilize_dynamic_drive_track(
     neck_stab = MAX_NECK_NOD_RAD * np.tanh((NECK_NOD_DAMPING * omega) / MAX_NECK_NOD_RAD)
 
     if n_frames >= 5:
-        out[:, :n_expr] = gaussian_filter1d(out[:, :n_expr], sigma=0.45, axis=0, mode="nearest")
-        eyes_smooth = gaussian_filter1d(eyes_slice, sigma=1.0, axis=0, mode="nearest")
+        out[:, :n_expr] = gaussian_filter1d(out[:, :n_expr], sigma=0.25, axis=0, mode="nearest")
+        eyes_centered = eyes_slice - np.median(eyes_slice, axis=0, keepdims=True)
+        eyes_smooth = gaussian_filter1d(eyes_centered, sigma=0.9, axis=0, mode="nearest")
     else:
-        eyes_smooth = eyes_slice
+        eyes_smooth = eyes_slice - np.median(eyes_slice, axis=0, keepdims=True)
     eyes_stab = MAX_EYES_POSE_RAD * np.tanh(eyes_smooth / MAX_EYES_POSE_RAD)
 
     out[:, n_expr : n_expr + 3] = 0.0
@@ -248,217 +237,37 @@ def resample_drive_track_118(
     return out
 
 
-def evaluate_wet_palpebral_aperture_weight(
-    positions_world: NDArray[np.float64],
-    left_eye_world: NDArray[np.float64],
-    right_eye_world: NDArray[np.float64],
-    *,
-    half_width_m: float = PALPEBRAL_SLIT_HALF_WIDTH_M,
-    half_height_m: float = PALPEBRAL_SLIT_HALF_HEIGHT_M,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """Evaluate crisp C1 3D wet palpebral eye-opening weights across the full cornea depth slab."""
-    weights_lr: list[NDArray[np.float64]] = []
-    for ec in (left_eye_world, right_eye_world):
-        cx = float(ec[0])
-        cy = float(ec[1]) + PALPEBRAL_SLIT_Y_OFFSET_M
-        dx = np.abs(positions_world[:, 0] - cx) / half_width_m
-        dy = np.abs(positions_world[:, 1] - cy) / half_height_m
-        r_almond = np.power(np.power(dx, 2.3) + np.power(dy, 2.3), 1.0 / 2.3)
-        w_xy = 1.0 - smooth_step_cos((r_almond - 0.88) / 0.14)
-        w_z = smooth_step_cos((positions_world[:, 2] - (float(ec[2]) - 0.002)) / 0.003)
-        weights_lr.append(np.clip(w_xy * w_z, 0.0, 1.0))
-    w_le, w_re = weights_lr[0], weights_lr[1]
-    return np.maximum(w_le, w_re), w_le, w_re
+def derive_calm_frontal_neutral_row(
+    all_118: NDArray[np.float32],
+    canonical_translation: NDArray[np.float32],
+    start_dynamic_ts: int = 1,
+) -> NDArray[np.float32]:
+    """Construct ``(1, 118)`` straight-ahead neutral rest state from calm closed-mouth frames.
 
-
-def fuse_trained_apertures_with_p0_skin(
-    *,
-    trained_local_xyz: NDArray[np.float32],
-    trained_local_rot_wxyz: NDArray[np.float32],
-    trained_local_scale: NDArray[np.float32],
-    trained_opacity: NDArray[np.float32],
-    trained_dc: NDArray[np.float32],
-    trained_sh_rest_cm: NDArray[np.float32],
-    trained_binding: NDArray[np.int32],
-    outer_bundle: OuterShellBundle,
-    v_neutral_world: NDArray[np.float64],
-    base_faces: NDArray[np.int32],
-    lbs_weights: NDArray[np.float32] | None = None,
-) -> tuple[
-    NDArray[np.float32],
-    NDArray[np.float32],
-    NDArray[np.float32],
-    NDArray[np.float32],
-    NDArray[np.float32],
-    NDArray[np.float32],
-    NDArray[np.int32],
-]:
-    """Fuse trained eyeball-bound wet-eye Gaussians with FLAME-bound P0 skin and dental arch.
-
-    1. Keeps ONLY eyeball-bound (``lbs[:, 3] + lbs[:, 4] > 0.35``) trained eye Gaussians inside the
-       wet palpebral slit so zero floating non-eyeball skin-blotch fog ever hovers over the cornea,
-       and suppresses smeared indoor lamp glare blobs inside the dark iris core while clamping
-       sclera highlights to natural photographic brightness.
-    2. Removes P0 eyeball-bound and open-slit side-glancing iris/sclera Gaussians while preserving
-       100% of P0's eyelashes, double-eyelid creases, eyebrows, skin pores, philtrum mole, outer
-       lip vermilion creases, chin, and uniform ambient-occlusion-shaded FLAME dental arch.
+    Sets ``rotation = 0, neck_pose = 0, jaw_pose = 0, eyes_pose = 0`` (canonical straight-ahead
+    FLAME gaze!) and blends a gentle 35% of the calmest closed-mouth dynamic frame's ``expr`` so
+    upper eyelids sit at natural straight-ahead open alertness while lips stay 100% closed at rest.
     """
-    if len(outer_bundle.inner_local_xyz) == 0:
-        return (
-            trained_local_xyz,
-            trained_local_rot_wxyz,
-            trained_local_scale,
-            trained_opacity,
-            trained_dc,
-            trained_sh_rest_cm,
-            trained_binding,
+    stride = int(FlameTopologyConst.DRIVE_STRIDE)
+    n_expr = int(FlameTopologyConst.NUM_EXPR_PARAMS)
+    neutral_row = np.zeros((1, stride), dtype=np.float32)
+    neutral_row[0, n_expr + 15 : n_expr + 18] = np.asarray(
+        canonical_translation, dtype=np.float32
+    ).reshape(3)
+
+    if len(all_118) > start_dynamic_ts:
+        dyn = all_118[start_dynamic_ts:]
+        jaw_mag = np.linalg.norm(dyn[:, n_expr + 6 : n_expr + 9], axis=1)
+        eyes_mag = np.linalg.norm(dyn[:, n_expr + 9 : n_expr + 15], axis=1)
+        expr_mag = np.linalg.norm(dyn[:, :n_expr], axis=1)
+        calm_mask = (jaw_mag <= float(np.percentile(jaw_mag, 20.0)) + 1e-4) & (
+            eyes_mag <= float(np.percentile(eyes_mag, 50.0)) + 1e-4
         )
-
-    fc, fo, fs = compute_triangle_frames(v_neutral_world, base_faces)
-    is_teeth_face: NDArray[np.bool_] = np.asarray(
-        (base_faces >= PROCEDURAL_TEETH_START_VID).any(axis=1), dtype=np.bool_
-    )
-    if lbs_weights is not None and lbs_weights.shape[1] >= 5:
-        eyeball_face_w = (
-            lbs_weights[base_faces, 3].astype(np.float64)
-            + lbs_weights[base_faces, 4].astype(np.float64)
-        ).mean(axis=1)
-        is_eyeball_face: NDArray[np.bool_] = np.asarray(
-            eyeball_face_w > EYEBALL_FACE_WEIGHT_MIN, dtype=np.bool_
-        )
-    else:
-        is_eyeball_face = (
-            outer_bundle.eye_region_face_mask
-            if len(outer_bundle.eye_region_face_mask) == len(base_faces)
-            else np.ones(len(base_faces), dtype=np.bool_)
-        )
-
-    t_sf = np.maximum(fs[trained_binding], 1e-6)
-    t_pos = fc[trained_binding] + np.einsum(
-        "nij,nj->ni", fo[trained_binding], trained_local_xyz.astype(np.float64) * t_sf[:, None]
-    )
-    b_bind = outer_bundle.inner_binding
-    b_sf = np.maximum(fs[b_bind], 1e-6)
-    b_pos = fc[b_bind] + np.einsum(
-        "nij,nj->ni", fo[b_bind], outer_bundle.inner_local_xyz.astype(np.float64) * b_sf[:, None]
-    )
-
-    le_w = outer_bundle.left_eye_world.astype(np.float64)
-    re_w = outer_bundle.right_eye_world.astype(np.float64)
-    w_eye_t, w_le_t, w_re_t = evaluate_wet_palpebral_aperture_weight(t_pos, le_w, re_w)
-    # Use a slightly tighter non-eyeball cutout (7.5mm x 2.6mm) on P0 eyelid/canthus splats so
-    # P0's medial caruncle, lateral canthus, and lower waterline overlap seamlessly with zero gap.
-    w_eye_b, _, _ = evaluate_wet_palpebral_aperture_weight(
-        b_pos,
-        le_w,
-        re_w,
-        half_width_m=0.0072,
-        half_height_m=0.0023,
-    )
-
-    # 1. Extract ONLY eyeball-bound trained wet-eye splats strictly inside the palpebral slit
-    #    (never top/bottom eyeball poles that could poke through upper/lower eyelids at +/-20 deg!)
-    t_is_eyeball = is_eyeball_face[trained_binding]
-    t_is_teeth = is_teeth_face[trained_binding]
-    eye_keep_w = np.where(t_is_eyeball & (~t_is_teeth), w_eye_t, 0.0)
-    raw_op_t = np.clip(trained_opacity.astype(np.float64), 0.0, 0.999999)
-    eff_op_eye = np.where(eye_keep_w <= 1e-4, 0.0, 1.0 - np.power(1.0 - raw_op_t, eye_keep_w))
-    keep_t_eye = eff_op_eye >= MIN_EXPORT_INNER_OPACITY
-
-    t_dc_clean = trained_dc.copy()
-    t_sh_clean = trained_sh_rest_cm.copy()
-    t_rgb = np.clip(0.5 + SH0_C0 * trained_dc.astype(np.float64), 0.0, 1.0)
-    t_luma = 0.299 * t_rgb[:, 0] + 0.587 * t_rgb[:, 1] + 0.114 * t_rgb[:, 2]
-
-    for ec, w_single in ((le_w, w_le_t), (re_w, w_re_t)):
-        eb_here = keep_t_eye & (
-            (np.abs(t_pos[:, 0] - ec[0]) < 0.013) & (np.abs(t_pos[:, 1] - ec[1]) < 0.007)
-        )
-        dark_iris = eb_here & (t_luma < 0.16) & (trained_opacity > 0.25)
-        if int(np.sum(dark_iris)) >= 16:
-            icx = float(np.median(t_pos[dark_iris, 0]))
-            icy = float(np.median(t_pos[dark_iris, 1]))
-            iris_med_rgb = np.clip(np.median(t_rgb[dark_iris], axis=0), 0.03, 0.11)
-        else:
-            icx = float(ec[0])
-            icy = float(ec[1]) + PALPEBRAL_SLIT_Y_OFFSET_M
-            iris_med_rgb = np.array([0.065, 0.045, 0.038], dtype=np.float64)
-
-        r_from_iris = np.hypot(t_pos[:, 0] - icx, (t_pos[:, 1] - icy) * 1.12)
-        # Suppress smeared ringlight/window glare blobs inside the 4.0mm dark iris core while
-        # preserving one tiny crisp natural specular catchlight at (+0.9mm, +0.7mm)!
-        catch_r = np.hypot(t_pos[:, 0] - (icx - 0.0009), t_pos[:, 1] - (icy + 0.0007))
-        in_glare = (
-            eb_here
-            & (r_from_iris < IRIS_GLARE_SUPPRESS_RADIUS_M)
-            & (t_luma > 0.18)
-            & (catch_r > 0.00055)
-        )
-        if np.any(in_glare):
-            blend_dark = (1.0 - smooth_step_cos((r_from_iris[in_glare] - 0.0028) / 0.0014))[:, None]
-            fixed_rgb = blend_dark * iris_med_rgb[None, :] + (1.0 - blend_dark) * np.minimum(
-                t_rgb[in_glare], 0.26
-            )
-            t_dc_clean[in_glare] = ((fixed_rgb - 0.5) / SH0_C0).astype(np.float32)
-            t_sh_clean[in_glare] = 0.0
-
-        # Gently cap over-bright neon-white sclera splats (> 0.72) to natural warm sclera tone
-        bright_sclera = eb_here & (r_from_iris >= IRIS_GLARE_SUPPRESS_RADIUS_M) & (t_luma > 0.68)
-        if np.any(bright_sclera):
-            scale_s = (0.68 / np.maximum(t_luma[bright_sclera], 0.68))[:, None]
-            scl_rgb = np.clip(
-                t_rgb[bright_sclera] * scale_s * np.array([[1.0, 0.96, 0.93]]), 0.0, 0.72
-            )
-            t_dc_clean[bright_sclera] = ((scl_rgb - 0.5) / SH0_C0).astype(np.float32)
-            t_sh_clean[bright_sclera] *= 0.25
-
-        # Keep tiny crisp natural catchlight soft (never harsh neon white)
-        in_catch = eb_here & (catch_r <= 0.00055) & (t_luma > 0.52)
-        if np.any(in_catch):
-            c_rgb = np.minimum(t_rgb[in_catch], 0.52)
-            t_dc_clean[in_catch] = ((c_rgb - 0.5) / SH0_C0).astype(np.float32)
-        del w_single
-
-    eye_xyz = trained_local_xyz[keep_t_eye].copy()
-    eye_sf = t_sf[keep_t_eye].astype(np.float32)
-    eye_sc = np.minimum(
-        trained_local_scale[keep_t_eye],
-        (MAX_EXPORT_EYE_WORLD_SCALE_M / eye_sf)[:, None],
-    ).astype(np.float32)
-
-    parts_xyz: list[NDArray[np.float32]] = [eye_xyz]
-    parts_rot: list[NDArray[np.float32]] = [trained_local_rot_wxyz[keep_t_eye]]
-    parts_sc: list[NDArray[np.float32]] = [eye_sc]
-    parts_op: list[NDArray[np.float32]] = [eff_op_eye[keep_t_eye].astype(np.float32)]
-    parts_dc: list[NDArray[np.float32]] = [t_dc_clean[keep_t_eye]]
-    parts_rest: list[NDArray[np.float32]] = [t_sh_clean[keep_t_eye]]
-    parts_bind: list[NDArray[np.int32]] = [trained_binding[keep_t_eye]]
-
-    # 2. Keep 100% of FLAME-bound P0 skin, eyelashes, eyebrows, tear troughs, outer lips, and
-    #    uniform dental arch, cutting ONLY the tight 7.2mm x 2.3mm open wet cornea window!
-    b_is_eyeball = is_eyeball_face[b_bind]
-    p0_keep_w = np.where(b_is_eyeball, 0.0, 1.0 - w_eye_b)
-    raw_op_b = np.clip(outer_bundle.inner_opacity.astype(np.float64), 0.0, 0.999999)
-    eff_op_b = np.where(p0_keep_w <= 1e-4, 0.0, 1.0 - np.power(1.0 - raw_op_b, p0_keep_w))
-    keep_b = eff_op_b >= MIN_EXPORT_INNER_OPACITY
-
-    parts_xyz.append(outer_bundle.inner_local_xyz[keep_b])
-    parts_rot.append(outer_bundle.inner_local_rot_wxyz[keep_b])
-    parts_sc.append(outer_bundle.inner_local_scale[keep_b])
-    parts_op.append(eff_op_b[keep_b].astype(np.float32))
-    parts_dc.append(outer_bundle.inner_dc[keep_b])
-    parts_rest.append(outer_bundle.inner_sh_rest_cm[keep_b])
-    parts_bind.append(b_bind[keep_b])
-
-    return (
-        np.concatenate(parts_xyz, axis=0).astype(np.float32),
-        np.concatenate(parts_rot, axis=0).astype(np.float32),
-        np.concatenate(parts_sc, axis=0).astype(np.float32),
-        np.concatenate(parts_op, axis=0).astype(np.float32),
-        np.concatenate(parts_dc, axis=0).astype(np.float32),
-        np.concatenate(parts_rest, axis=0).astype(np.float32),
-        np.concatenate(parts_bind, axis=0).astype(np.int32),
-    )
+        if int(np.sum(calm_mask)) >= 4:
+            calm_expr = np.median(dyn[calm_mask, :n_expr], axis=0)
+            if float(np.linalg.norm(calm_expr)) <= max(3.5, float(np.median(expr_mag))):
+                neutral_row[0, :n_expr] = (0.35 * calm_expr).astype(np.float32)
+    return neutral_row
 
 
 def export_web_bundle(
@@ -467,7 +276,7 @@ def export_web_bundle(
     iteration: int = int(TrainingConst.ITERATIONS),
     export_all_takes: bool = False,
 ) -> WebExportSummary:
-    """Export ``flame_model.bin``, unified ``gv_avatar.bin``, and stabilized ``drive_*.bin``."""
+    """Export ``flame_model.bin``, end-to-end trained ``gv_avatar.bin``, and ``drive_*.bin``."""
     require_flame_assets(paths.flame_assets_dir)
     manifest_path = paths.merged_dir / "merge_manifest.json"
     if not manifest_path.is_file():
@@ -520,19 +329,26 @@ def export_web_bundle(
         paths.web_out_dir.mkdir(parents=True, exist_ok=True)
 
         shape_o = cast(NDArray[np.float32], fp["shape"].detach().cpu().numpy().astype(np.float32))
-        static_off = cast(
-            NDArray[np.float32], fp["static_offset"][0].detach().cpu().numpy().astype(np.float32)
+        static_off_raw = cast(
+            NDArray[np.float32], fp["static_offset"].detach().cpu().numpy().astype(np.float32)
         )
+        static_off = static_off_raw[0] if static_off_raw.ndim == 3 else static_off_raw
         v_template = cast(
             NDArray[np.float32], fm.v_template.detach().cpu().numpy().astype(np.float32)
         )
+        if len(static_off) < len(v_template):
+            padded_off = np.zeros_like(v_template)
+            padded_off[: len(static_off)] = static_off
+            static_off = padded_off
         shapedirs = cast(
             NDArray[np.float32], fm.shapedirs.detach().cpu().numpy().astype(np.float32)
         )
         n_shape = int(FlameTopologyConst.NUM_SHAPE_PARAMS)
         n_expr = int(FlameTopologyConst.NUM_EXPR_PARAMS)
         shape_delta = np.einsum("l,vkl->vk", shape_o[:n_shape], shapedirs[:, :, :n_shape])
-        v_shaped_fixed = (v_template + shape_delta + static_off).astype(np.float32)
+        v_shaped_fixed = (v_template + shape_delta + static_off[: len(v_template)]).astype(
+            np.float32
+        )
         expr_dirs = (
             shapedirs[:, :, n_shape : n_shape + n_expr]
             .transpose(2, 0, 1)
@@ -552,7 +368,7 @@ def export_web_bundle(
             NDArray[np.float32], fp["translation"][0].detach().cpu().numpy().astype(np.float32)
         )
 
-        # 1. Extract & sanitize inner trained FLAME Gaussians
+        # 1. Extract end-to-end trained inner FLAME Gaussians (zero post-hoc hole-punching!)
         local_xyz = cast(NDArray[np.float32], model._xyz.detach().cpu().numpy().astype(np.float32))
         rot = cast(NDArray[np.float32], model._rotation.detach().cpu().numpy().astype(np.float32))
         rot = (rot / np.maximum(np.linalg.norm(rot, axis=1, keepdims=True), 1e-12)).astype(
@@ -599,10 +415,10 @@ def export_web_bundle(
         max_out_n = np.where(
             is_eye_b, MAX_EXPORT_EYE_OUTWARD_NORMAL_M, MAX_EXPORT_SKIN_OUTWARD_NORMAL_M
         ).astype(np.float32)
-        min_in_n = np.where(is_eye_b, -0.0040, MAX_EXPORT_INWARD_NORMAL_M).astype(np.float32)
+        min_in_n = np.where(is_eye_b, -0.0038, MAX_EXPORT_INWARD_NORMAL_M).astype(np.float32)
         metric_xyz[:, 1] = np.clip(metric_xyz[:, 1], min_in_n, max_out_n)
         tang_norm = np.hypot(metric_xyz[:, 0], metric_xyz[:, 2])
-        max_tang = np.where(is_eye_b, 0.0040, MAX_EXPORT_TANGENTIAL_M).astype(np.float32)
+        max_tang = np.where(is_eye_b, 0.0042, MAX_EXPORT_TANGENTIAL_M).astype(np.float32)
         over_t = tang_norm > max_tang
         if np.any(over_t):
             t_shrink = max_tang[over_t] / np.maximum(tang_norm[over_t], 1e-7)
@@ -619,32 +435,9 @@ def export_web_bundle(
         sh_rest_cm = sh_rest_cm[keep_inner]
         binding = binding[keep_inner]
 
-        # 2. Fuse aperture-trained inner splats with FLAME-bound P0 skin + P0 360 outer shell
+        # 2. Concatenate co-rasterized P0 360 outer shell directly (exact training parity!)
         outer_count = 0
         if outer_bundle is not None:
-            (
-                local_xyz,
-                rot,
-                local_scale,
-                opacity,
-                dc,
-                sh_rest_cm,
-                binding,
-            ) = fuse_trained_apertures_with_p0_skin(
-                trained_local_xyz=local_xyz,
-                trained_local_rot_wxyz=rot,
-                trained_local_scale=local_scale,
-                trained_opacity=opacity,
-                trained_dc=dc,
-                trained_sh_rest_cm=sh_rest_cm,
-                trained_binding=binding,
-                outer_bundle=outer_bundle,
-                v_neutral_world=(
-                    v_shaped_fixed.astype(np.float64) + t_orbit0.astype(np.float64)[None, :]
-                ),
-                base_faces=base_faces,
-                lbs_weights=lbs_weights,
-            )
             (
                 v_shaped_out,
                 expr_dirs_out,
@@ -707,7 +500,7 @@ def export_web_bundle(
             )
         )
 
-        # 3. Export canonical neutral & neck-pivot-stabilized dynamic DRV1 tracks
+        # 3. Export straight-ahead neutral & neck-pivot-stabilized dynamic DRV1 tracks
         expr_all = cast(NDArray[np.float32], fp["expr"].detach().cpu().numpy().astype(np.float32))
         rot_all = cast(
             NDArray[np.float32], fp["rotation"].detach().cpu().numpy().astype(np.float32)
@@ -730,8 +523,7 @@ def export_web_bundle(
         ).astype(np.float32)
 
         drive_paths: dict[str, Path] = {}
-        neutral_row = np.zeros((1, int(FlameTopologyConst.DRIVE_STRIDE)), dtype=np.float32)
-        neutral_row[0, n_expr + 15 : n_expr + 18] = t_orbit0
+        neutral_row = derive_calm_frontal_neutral_row(all_118, t_orbit0, start_dynamic_ts=1)
         neutral_path = paths.web_out_dir / "drive_neutral.bin"
         neutral_path.write_bytes(pack_drive_track_bytes(neutral_row))
         drive_paths["neutral"] = neutral_path

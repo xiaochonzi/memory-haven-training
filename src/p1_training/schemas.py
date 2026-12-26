@@ -115,8 +115,43 @@ class TrackingConfig(BaseModel):
         description="Worker count for VHAP STAR 68-point facial landmark detection.",
     )
     photometric: bool = Field(
-        default=False,
-        description="Enable VHAP photometric refinement (False = Colab landmark-only parity).",
+        default=True,
+        description="Enable two-stage coarse-to-fine landmark + photometric VHAP refinement.",
+    )
+
+
+class SequenceArticulationReport(BaseModel):
+    """Automatic kinematic articulation & gaze quality verification metrics for a tracked take."""
+
+    take_name: str = Field(..., description="Dynamic take identifier.")
+    num_frames: int = Field(..., ge=1, description="Number of tracked frames in the sequence.")
+    lmk2d_open_range_norm: float = Field(
+        ...,
+        ge=0.0,
+        description="95th-5th percentile 2D inner-lip vertical opening normalized by eye span.",
+    )
+    flame3d_open_max_mm: float = Field(
+        ..., ge=0.0, description="Maximum tracked 3D FLAME inner-lip vertical gap in millimeters."
+    )
+    flame3d_open_range_mm: float = Field(
+        ...,
+        ge=0.0,
+        description="95th-5th percentile tracked 3D FLAME inner-lip vertical gap in millimeters.",
+    )
+    jaw_pose_max_rad: float = Field(
+        ..., ge=0.0, description="Maximum tracked jaw_pose[:, 0] opening angle in radians."
+    )
+    lip_open_correlation: float = Field(
+        ...,
+        ge=-1.0,
+        le=1.0,
+        description="Pearson correlation between 2D landmark lip opening and 3D FLAME lip opening.",
+    )
+    pupil_valid_ratio: float = Field(
+        ...,
+        ge=0.0,
+        le=1.0,
+        description="Fraction of frames with open-eye subpixel 2D pupil gaze supervision.",
     )
 
 

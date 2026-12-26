@@ -13,11 +13,53 @@ import math
 from typing import Optional, Union
 import numpy as np
 import torch
+from torch import nn
+import torch.nn.functional as F
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 from roma import quat_product, quat_wxyz_to_xyzw, quat_xyzw_to_wxyz, rotmat_to_unitquat
 from scene import GaussianModel, FlameGaussianModel
 from flame_model.lbs import batch_rodrigues
 from utils.sh_utils import eval_sh
+
+
+class SequenceLightingAdapter(nn.Module):
+    """Differentiable per-take ISP color & 3D-normal directional shading adapter.
+
+    Absorbs cross-capture camera white-balance/exposure shifts and room directional lighting
+    differences on dynamic video sequences (``take_index >= 1``) so canonical 3D Gaussians learn
+    high-frequency teeth, oral mucosa, and eyeball detail without growing skin shadow blotches.
+    """
+
+    def __init__(self, num_sequences: int):
+        super().__init__()
+        n_seq = max(2, int(num_sequences))
+        self.delta_color = nn.Parameter(torch.zeros((n_seq, 3, 3), dtype=torch.float32))
+        self.color_bias = nn.Parameter(torch.zeros((n_seq, 3), dtype=torch.float32))
+        self.normal_light = nn.Parameter(torch.zeros((n_seq, 3), dtype=torch.float32))
+
+    def forward_splat_colors(
+        self,
+        raw_rgb: torch.Tensor,
+        splat_normals: torch.Tensor,
+        take_index: int,
+    ) -> torch.Tensor:
+        if take_index <= 0 or take_index >= int(self.delta_color.shape[0]):
+            return raw_rgb
+        dc = 0.22 * torch.tanh(self.delta_color[take_index])
+        cb = 0.10 * torch.tanh(self.color_bias[take_index])
+        nl = 0.26 * torch.tanh(self.normal_light[take_index])
+        mat = torch.eye(3, device=raw_rgb.device, dtype=raw_rgb.dtype) + dc
+        shade = (1.0 + (splat_normals @ nl)).clamp(0.74, 1.26).unsqueeze(1)
+        return ((raw_rgb @ mat.T) * shade + cb.unsqueeze(0)).clamp_min(0.0)
+
+    def regularization_loss(self, take_index: int) -> torch.Tensor:
+        if take_index <= 0 or take_index >= int(self.delta_color.shape[0]):
+            return self.delta_color.new_zeros(())
+        return 1e-2 * (
+            self.delta_color[take_index].pow(2).mean()
+            + self.color_bias[take_index].pow(2).mean()
+            + self.normal_light[take_index].pow(2).mean()
+        )
 
 
 class OuterShellCoRasterState:
@@ -100,6 +142,7 @@ def render(
     scaling_modifier=1.0,
     override_color=None,
     outer_shell: Optional[OuterShellCoRasterState] = None,
+    lighting_adapter: Optional[SequenceLightingAdapter] = None,
 ):
     """Render trainable inner FLAME Gaussians (optionally co-rasterized with frozen P0 outer shell)."""
     inner_xyz = pc.get_xyz
@@ -164,18 +207,43 @@ def render(
 
     shs = None
     colors_precomp = None
+    roi_meta = getattr(viewpoint_camera, "roi_meta", None)
+    take_index = (
+        int(roi_meta.get("take_index", 0))
+        if isinstance(roi_meta, dict) and roi_meta.get("take_index") is not None
+        else 0
+    )
+    use_lighting_adapter = (
+        lighting_adapter is not None and take_index >= 1 and override_color is None
+    )
     if override_color is None:
         all_features = (
             torch.cat([pc.get_features, o_shs], dim=0) if use_outer else pc.get_features
         )
-        if pipe.convert_SHs_python:
+        if pipe.convert_SHs_python or use_lighting_adapter:
             shs_view = all_features.transpose(1, 2).view(-1, 3, (pc.max_sh_degree + 1) ** 2)
             dir_pp = means3D - viewpoint_camera.camera_center.cuda().repeat(
                 all_features.shape[0], 1
             )
-            dir_pp_normalized = dir_pp / dir_pp.norm(dim=1, keepdim=True)
+            dir_pp_normalized = dir_pp / dir_pp.norm(dim=1, keepdim=True).clamp_min(1e-8)
             sh2rgb = eval_sh(pc.active_sh_degree, shs_view, dir_pp_normalized)
             colors_precomp = torch.clamp_min(sh2rgb + 0.5, 0.0)
+            if use_lighting_adapter:
+                if getattr(pc, "binding", None) is not None and getattr(pc, "face_orien_mat", None) is not None:
+                    inner_normals = pc.face_orien_mat[pc.binding, :, 1]
+                else:
+                    inner_normals = F.normalize(inner_xyz, dim=1)
+                if use_outer:
+                    head_center = outer_shell.j1 + outer_shell.t0 + torch.tensor(
+                        [0.0, 0.075, 0.015], device=o_xyz.device, dtype=o_xyz.dtype
+                    )
+                    outer_normals = F.normalize(o_xyz - head_center[None, :], dim=1)
+                    all_normals = torch.cat([inner_normals, outer_normals], dim=0)
+                else:
+                    all_normals = inner_normals
+                colors_precomp = lighting_adapter.forward_splat_colors(
+                    colors_precomp, all_normals.detach(), take_index
+                )
         else:
             shs = all_features
     else:

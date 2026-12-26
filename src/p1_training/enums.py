@@ -68,22 +68,39 @@ class OuterShellConst(IntEnum):
     EXTENDED_NUM_FACES = 10149
 
 
+class FlameSemanticRegion(StrEnum):
+    """Universal FLAME-2023 + teeth topological semantic regions."""
+
+    EYEBALL = "eyeball"
+    IRIS = "iris"
+    SCLERA = "sclera"
+    EYELID = "eyelid"
+    UPPER_OUTER_LIP = "upper_outer_lip"
+    LOWER_OUTER_LIP = "lower_outer_lip"
+    INNER_MOUTH = "inner_mouth"
+    UPPER_TEETH = "upper_teeth"
+    LOWER_TEETH = "lower_teeth"
+    EXTERIOR_SKIN = "exterior_skin"
+
+
 class TrackingConst(IntEnum):
-    """Default VHAP monocular tracking & RVM alpha parameters (matching Colab L4 run)."""
+    """Default VHAP coarse-to-fine monocular tracking & RVM alpha parameters."""
 
     TRACK_FPS = 24
     VHAP_LANDMARK_NJOBS = 4
     RVM_WARMUP_FRAMES = 10
+    LMK_SEQUENTIAL_STEPS = 60
     PHOTOMETRIC_TEX_RES = 512
     PHOTOMETRIC_INIT_STEPS = 250
-    PHOTOMETRIC_GLOBAL_EPOCHS = 15
+    PHOTOMETRIC_SEQ_STEPS = 15
+    PHOTOMETRIC_GLOBAL_EPOCHS = 20
 
 
 class TrainingConst(IntEnum):
-    """Default GaussianAvatars training parameters (P0 warm-started full-frame 18k)."""
+    """Default end-to-end GaussianAvatars training parameters (24k full-frame SH3)."""
 
-    ITERATIONS = 18_000
-    SAVE_INTERVAL = 6_000
+    ITERATIONS = 24_000
+    SAVE_INTERVAL = 8_000
     RESOLUTION_SCALE = 1
     SH_DEGREE = 3
 

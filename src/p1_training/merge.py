@@ -34,11 +34,13 @@ from p1_training.enums import (
     WHITE_BG_VALUE,
     FlameTopologyConst,
 )
+from p1_training.flame_topology import LIP_INSIDE_RING_LOWER_VIDS, LIP_INSIDE_RING_UPPER_VIDS
 from p1_training.outer_shell import (
     PROCEDURAL_TEETH_START_VID,
     InnerFaceAnatomy,
     build_outer_shell_bundle,
     derive_inner_face_anatomy,
+    estimate_p0_orbit_eyes_pose,
     evaluate_inner_face_weight,
     refine_flame_static_offset_to_p0_surface,
     save_outer_shell_npz,
@@ -50,16 +52,16 @@ UPRIGHT_CANONICAL_WORLD_FRAME = "upright_canonical_flame"
 UPRIGHT_WORLD_FLIP: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 OPENGL_TO_OPENCV_CAM: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
-SKIN_GAIN_MIN: float = 0.86
-SKIN_GAIN_MAX: float = 1.16
-ORBIT_IRIS_HALF_WIDTH_M: float = 0.0095
-ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0046
-DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0115
-DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0058
-EYE_CUTOUT_HALF_WIDTH_M: float = 0.0135
-EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0074
-MAX_FRONTAL_EYE_POSE_RAD: float = 0.14
-MAX_IRIS_GAZE_DRIFT_RATIO: float = 0.13
+SKIN_GAIN_MIN: float = 0.90
+SKIN_GAIN_MAX: float = 1.10
+ORBIT_IRIS_HALF_WIDTH_M: float = 0.0135
+ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0062
+DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0155
+DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0092
+EYE_CUTOUT_HALF_WIDTH_M: float = 0.0140
+EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0080
+MAX_FRONTAL_EYE_POSE_RAD: float = 0.24
+MAX_IRIS_GAZE_DRIFT_RATIO: float = 0.17
 
 
 def convert_orbit_c2w_to_upright_world(
@@ -545,6 +547,7 @@ def merge_orbit_and_dynamic_takes(
     ).astype(np.float32)
 
     # 1. Refine FLAME-2023 static_offset directly onto Stage-E P0 avatar_360.ply skin surface
+    orbit_eyes_pose: NDArray[np.float32] = np.zeros((6,), dtype=np.float32).reshape(-1)
     if paths.outer_ply_path is not None and paths.outer_ply_path.is_file():
         v_shaped_orbit, static_offset_orbit = refine_flame_static_offset_to_p0_surface(
             p0_ply_path=paths.outer_ply_path,
@@ -556,6 +559,18 @@ def merge_orbit_and_dynamic_takes(
             neutral_translation=t_orbit0,
         )
         s_off_padded = _pad_static_offset(static_offset_orbit, num_verts)
+        orbit_eyes_pose = estimate_p0_orbit_eyes_pose(
+            p0_ply_path=paths.outer_ply_path,
+            v_shaped=v_shaped_orbit,
+            j_regressor=j_reg_np,
+            lbs_weights=lbs_np,
+            neutral_translation=t_orbit0,
+        )
+        print(
+            f"[Merge] Estimated P0 orbit 3D eyeball gaze eyes_pose[0]: "
+            f"L={np.round(np.degrees(orbit_eyes_pose[:3]), 2).tolist()} deg, "
+            f"R={np.round(np.degrees(orbit_eyes_pose[3:6]), 2).tolist()} deg"
+        )
 
     zero_3 = np.zeros((1, 3), dtype=np.float32)
     zero_6 = np.zeros((1, 6), dtype=np.float32)
@@ -567,7 +582,7 @@ def merge_orbit_and_dynamic_takes(
         rotation=zero_3,
         neck_pose=zero_3,
         jaw_pose=zero_3,
-        eyes_pose=zero_6,
+        eyes_pose=orbit_eyes_pose[None],
         shape=shape_orbit,
         expr=zero_expr,
         static_offset=static_offset_orbit,
@@ -579,7 +594,7 @@ def merge_orbit_and_dynamic_takes(
         zero_3,
         zero_3,
         zero_3,
-        zero_6,
+        orbit_eyes_pose[None],
         t_orbit0[None],
         static_off_2d=s_off_padded,
     )
@@ -595,7 +610,7 @@ def merge_orbit_and_dynamic_takes(
     vert_w_in = evaluate_inner_face_weight(verts_orbit, anatomy)
     skin_vert_mask = _select_skin_vertex_mask(verts_orbit, anatomy, vert_w_in)
 
-    # 2. Build unified P0 outer shell + P0 inner-face warm-start bundle
+    # 2. Build unified P0 outer shell + topological P0 inner-face warm-start bundle
     outer_splat_count = 0
     active_inner_face_count = int(FlameTopologyConst.NUM_FACES)
     outer_npz_path = out_dir / OUTER_SHELL_ARCHIVE_NAME
@@ -607,6 +622,8 @@ def merge_orbit_and_dynamic_takes(
             j_regressor=j_reg_np,
             lbs_weights=lbs_np,
             neutral_translation=t_orbit0,
+            posed_v_neutral=verts_orbit.astype(np.float32),
+            orbit_eyes_pose=orbit_eyes_pose,
         )
         save_outer_shell_npz(outer_bundle, outer_npz_path)
         outer_splat_count = int(len(outer_bundle.outer_pos_up))
@@ -707,7 +724,11 @@ def merge_orbit_and_dynamic_takes(
 
         # Orbit spatial metadata: preserve 100% of eyelids/canthi/brows/skin; only gently soften
         # the tiny 5.2mm x 3.6mm central iris shift disk to floor weight 0.15!
-        roi_meta: dict[str, object] = {"is_orbit": True}
+        roi_meta: dict[str, object] = {
+            "is_orbit": True,
+            "take_index": 0,
+            "sample_weight": 1.0,
+        }
         iris_softboxes: list[list[float]] = []
         if cam_pos[2] > 0.04:
             eye_pts = np.vstack([anatomy.left_eye_center, anatomy.right_eye_center])
@@ -1033,7 +1054,31 @@ def merge_orbit_and_dynamic_takes(
         float(np.median(all_frontal_iris_ratios)) if all_frontal_iris_ratios else 0.0
     )
 
-    for (
+    # Compute global 98th-percentile 3D inner-lip opening & 95th-percentile expression norm
+    # across all dynamic frames for kinematic-stratified importance sampling in train.py
+    all_lip_open_m: list[float] = []
+    all_expr_norms: list[float] = []
+    up_ring = list(LIP_INSIDE_RING_UPPER_VIDS)[4:11]
+    lo_ring = list(LIP_INSIDE_RING_LOWER_VIDS)[4:11]
+    for item_p in take_prepared:
+        v_seq_p = item_p[8]
+        e_seq_p = item_p[9]
+        gaps_p = np.maximum(
+            v_seq_p[:, up_ring, 1].mean(axis=1) - v_seq_p[:, lo_ring, 1].mean(axis=1),
+            0.0,
+        )
+        all_lip_open_m.extend(float(g) for g in gaps_p)
+        all_expr_norms.extend(float(en) for en in np.linalg.norm(e_seq_p, axis=1))
+    ref_lip_open_m = max(
+        0.010,
+        float(np.percentile(all_lip_open_m, 98.0)) if all_lip_open_m else 0.015,
+    )
+    ref_expr_norm = max(
+        1.0,
+        float(np.percentile(all_expr_norms, 95.0)) if all_expr_norms else 2.5,
+    )
+
+    for take_seq_idx, (
         take,
         take_export_dir,
         take_frames,
@@ -1049,7 +1094,7 @@ def merge_orbit_and_dynamic_takes(
         eyes_seq,
         gain_rgb,
         take_iris_ratios,
-    ) in take_prepared:
+    ) in enumerate(take_prepared, start=1):
         start_ts = timestep_cursor
         for f_idx, frame in enumerate(take_frames):
             new_rot = rot_seq[f_idx]
@@ -1090,7 +1135,17 @@ def merge_orbit_and_dynamic_takes(
                 posed_verts[inner_vert_idx], c2w_orbit_gl, fovx_d, w_d, h_d
             )
             valid_in = iz > 0.10
-            roi_meta_dyn: dict[str, object] = {"is_orbit": False}
+            lip_open_f = max(
+                0.0,
+                float(posed_verts[up_ring, 1].mean() - posed_verts[lo_ring, 1].mean()),
+            )
+            norm_open = min(1.5, lip_open_f / ref_lip_open_m)
+            norm_expr = min(1.2, float(np.linalg.norm(expr_f[0])) / ref_expr_norm)
+            roi_meta_dyn: dict[str, object] = {
+                "is_orbit": False,
+                "take_index": take_seq_idx,
+                "lip_open_mm": round(lip_open_f * 1000.0, 2),
+            }
             if np.any(valid_in):
                 iu_v, iv_v = iu[valid_in], iv[valid_in]
                 cx_e = 0.5 * (float(np.min(iu_v)) + float(np.max(iu_v)))
@@ -1179,6 +1234,9 @@ def merge_orbit_and_dynamic_takes(
                         )
                 if focus_ellipses:
                     roi_meta_dyn["eye_focus_ellipses"] = focus_ellipses
+
+            sample_w = 1.0 + 4.5 * norm_open + 1.2 * norm_expr + (0.0 if is_off_gaze else 0.6)
+            roi_meta_dyn["sample_weight"] = round(float(sample_w), 4)
 
             copied_keys = (
                 "camera_index",

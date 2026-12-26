@@ -113,14 +113,14 @@ class FlameGaussianModel(GaussianModel):
     def apply_metric_safety_clamps(
         self,
         min_world_scale=0.00012,
-        max_skin_world_scale=0.0024,
-        max_eye_world_scale=0.0018,
+        max_skin_world_scale=0.0028,
+        max_eye_world_scale=0.0020,
         max_anisotropy=4.0,
-        max_eye_outward_normal=0.0010,
+        max_eye_outward_normal=0.0011,
         max_skin_outward_normal=0.0012,
-        min_eye_inward_normal=-0.0035,
-        min_skin_inward_normal=-0.0110,
-        max_eye_tangential=0.0040,
+        min_eye_inward_normal=-0.0038,
+        min_skin_inward_normal=-0.0140,
+        max_eye_tangential=0.0042,
         max_skin_tangential=0.0075,
     ):
         if self.binding is None or self._scaling.numel() == 0:
@@ -173,11 +173,17 @@ class FlameGaussianModel(GaussianModel):
             num_verts = self.flame_model.v_template.shape[0]
 
             if not self.disable_flame_static_offset:
-                static_offset = torch.from_numpy(meshes[0]['static_offset'])
-                if static_offset.shape[0] != num_verts:
-                    static_offset = torch.nn.functional.pad(static_offset, (0, 0, 0, num_verts - meshes[0]['static_offset'].shape[1]))
+                raw_so = torch.from_numpy(meshes[0]['static_offset']).float()
+                if raw_so.ndim == 2:
+                    raw_so = raw_so.unsqueeze(0)
+                if raw_so.shape[1] < num_verts:
+                    static_offset = torch.nn.functional.pad(
+                        raw_so, (0, 0, 0, num_verts - raw_so.shape[1])
+                    )
+                else:
+                    static_offset = raw_so[:, :num_verts, :]
             else:
-                static_offset = torch.zeros([num_verts, 3])
+                static_offset = torch.zeros([1, num_verts, 3])
 
             T = self.num_timesteps
 
