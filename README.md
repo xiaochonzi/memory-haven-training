@@ -1,6 +1,11 @@
-# p1-training · 自包含 FLAME 绑定动态 3DGS 训练工程（uv + src-layout）
+# p1-training · 自包含 FLAME 绑定动态 3DGS 离线建模工程（uv + src-layout）
 
-本项目是 Memory Haven P1 阶段的**独立、自包含 Python 训练工程**，使用 `uv` + `hatchling` + `src`-layout 管理，已将上游开源跟踪器 **VHAP**（`src/vhap/`）和动态 3DGS 训练器 **GaussianAvatars**（`src/gaussian_avatars/`）直接迁入项目自身管理，**不再依赖仓库外部的 `third_party/` 目录**。
+本项目是 Memory Haven 的**纯离线数字人建模工厂**（`uv` + `hatchling` + `src`-layout），融合了静态 360° 三环绕重建（`src/p1_training/orbit/`，CLI `--stage orbit-build`）与内嵌自管的 **VHAP**（`src/vhap/`）+ **GaussianAvatars**（`src/gaussian_avatars/`）动态训练管线，唯一职责是将准备好的样本数据输出为 `gv_avatar.bin`（`GVA2` SH3）+ `flame_model.bin`（`FLM1`）+ 校准用 `drive_*.bin`（`DRV1`）。
+
+> **深入文档**：
+> - 完整架构、各阶段实现原理、现存问题与演进计划：[**`ARCHITECTURE_AND_ROADMAP.md`**](./ARCHITECTURE_AND_ROADMAP.md)
+> - Colab L4 实操手册、数据同步与排错速查：[**`COLAB_RUNBOOK.md`**](./COLAB_RUNBOOK.md)
+> - 在线实时语音驱动（任意音频 / 麦克风 → 118D FLAME）已独立拆分至 `../avatar-speech-driver/`。
 
 ---
 
