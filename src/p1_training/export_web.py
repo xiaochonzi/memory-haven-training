@@ -42,22 +42,23 @@ LEGACY_WEB_TAKE_FILENAMES: dict[str, str] = {
     "take_0005": "drive_take5.bin",
 }
 
+MAX_EXPORT_INNER_OPACITY_FLOOR: float = 0.008
 MIN_EXPORT_INNER_OPACITY: float = 0.008
 MAX_EXPORT_WORLD_SCALE_M: float = 0.0024
-MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0018
-MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0009
-MAX_EXPORT_SKIN_OUTWARD_NORMAL_M: float = 0.0012
+MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0022
+MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0014
+MAX_EXPORT_SKIN_OUTWARD_NORMAL_M: float = 0.0014
 MAX_EXPORT_INWARD_NORMAL_M: float = -0.0110
 MAX_EXPORT_TANGENTIAL_M: float = 0.0075
 NECK_NOD_DAMPING: float = 0.55
 MAX_NECK_NOD_RAD: float = 0.115
 MAX_EYES_POSE_RAD: float = 0.10
 
-PALPEBRAL_SLIT_Y_OFFSET_M: float = -0.0012
-PALPEBRAL_SLIT_Z_OFFSET_M: float = 0.0115
-PALPEBRAL_SLIT_HALF_WIDTH_M: float = 0.0092
-PALPEBRAL_SLIT_HALF_HEIGHT_M: float = 0.0031
-PALPEBRAL_SLIT_HALF_DEPTH_M: float = 0.0085
+PALPEBRAL_SLIT_Y_OFFSET_M: float = -0.0006
+PALPEBRAL_SLIT_HALF_WIDTH_M: float = 0.0086
+PALPEBRAL_SLIT_HALF_HEIGHT_M: float = 0.0028
+IRIS_GLARE_SUPPRESS_RADIUS_M: float = 0.0044
+EYEBALL_FACE_WEIGHT_MIN: float = 0.35
 
 
 def pack_flame_model_bytes(
@@ -251,19 +252,20 @@ def evaluate_wet_palpebral_aperture_weight(
     positions_world: NDArray[np.float64],
     left_eye_world: NDArray[np.float64],
     right_eye_world: NDArray[np.float64],
+    *,
+    half_width_m: float = PALPEBRAL_SLIT_HALF_WIDTH_M,
+    half_height_m: float = PALPEBRAL_SLIT_HALF_HEIGHT_M,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """Evaluate smooth C1 3D wet palpebral eye-opening weights strictly inside lash lines."""
+    """Evaluate crisp C1 3D wet palpebral eye-opening weights across the full cornea depth slab."""
     weights_lr: list[NDArray[np.float64]] = []
     for ec in (left_eye_world, right_eye_world):
         cx = float(ec[0])
         cy = float(ec[1]) + PALPEBRAL_SLIT_Y_OFFSET_M
-        cz = float(ec[2]) + PALPEBRAL_SLIT_Z_OFFSET_M
-        dx = np.abs(positions_world[:, 0] - cx) / PALPEBRAL_SLIT_HALF_WIDTH_M
-        dy = np.abs(positions_world[:, 1] - cy) / PALPEBRAL_SLIT_HALF_HEIGHT_M
-        dz = np.abs(positions_world[:, 2] - cz) / PALPEBRAL_SLIT_HALF_DEPTH_M
+        dx = np.abs(positions_world[:, 0] - cx) / half_width_m
+        dy = np.abs(positions_world[:, 1] - cy) / half_height_m
         r_almond = np.power(np.power(dx, 2.3) + np.power(dy, 2.3), 1.0 / 2.3)
-        w_xy = 1.0 - smooth_step_cos((r_almond - 0.76) / 0.28)
-        w_z = 1.0 - smooth_step_cos((dz - 0.85) / 0.30)
+        w_xy = 1.0 - smooth_step_cos((r_almond - 0.88) / 0.14)
+        w_z = smooth_step_cos((positions_world[:, 2] - (float(ec[2]) - 0.002)) / 0.003)
         weights_lr.append(np.clip(w_xy * w_z, 0.0, 1.0))
     w_le, w_re = weights_lr[0], weights_lr[1]
     return np.maximum(w_le, w_re), w_le, w_re
@@ -281,6 +283,7 @@ def fuse_trained_apertures_with_p0_skin(
     outer_bundle: OuterShellBundle,
     v_neutral_world: NDArray[np.float64],
     base_faces: NDArray[np.int32],
+    lbs_weights: NDArray[np.float32] | None = None,
 ) -> tuple[
     NDArray[np.float32],
     NDArray[np.float32],
@@ -290,13 +293,15 @@ def fuse_trained_apertures_with_p0_skin(
     NDArray[np.float32],
     NDArray[np.int32],
 ]:
-    """Fuse trained wet-eye & teeth aperture Gaussians with pore-sharp FLAME-bound P0 skin.
+    """Fuse trained eyeball-bound wet-eye Gaussians with FLAME-bound P0 skin and dental arch.
 
-    Preserves 100% of P0's razor-sharp 900px skin pores, eyebrows, eyelashes, double-eyelid
-    creases, philtrum mole, outer lip vermilion creases, and chin across all 360-degree views
-    (eliminating multi-view lighting-disagreement skin blotches), while seamlessly inserting the
-    Colab-trained centered forward-looking wet iris/sclera inside the palpebral slits and shaded
-    warm-enamel teeth inside the oral cavity.
+    1. Keeps ONLY eyeball-bound (``lbs[:, 3] + lbs[:, 4] > 0.35``) trained eye Gaussians inside the
+       wet palpebral slit so zero floating non-eyeball skin-blotch fog ever hovers over the cornea,
+       and suppresses smeared indoor lamp glare blobs inside the dark iris core while clamping
+       sclera highlights to natural photographic brightness.
+    2. Removes P0 eyeball-bound and open-slit side-glancing iris/sclera Gaussians while preserving
+       100% of P0's eyelashes, double-eyelid creases, eyebrows, skin pores, philtrum mole, outer
+       lip vermilion creases, chin, and uniform ambient-occlusion-shaded FLAME dental arch.
     """
     if len(outer_bundle.inner_local_xyz) == 0:
         return (
@@ -313,6 +318,20 @@ def fuse_trained_apertures_with_p0_skin(
     is_teeth_face: NDArray[np.bool_] = np.asarray(
         (base_faces >= PROCEDURAL_TEETH_START_VID).any(axis=1), dtype=np.bool_
     )
+    if lbs_weights is not None and lbs_weights.shape[1] >= 5:
+        eyeball_face_w = (
+            lbs_weights[base_faces, 3].astype(np.float64)
+            + lbs_weights[base_faces, 4].astype(np.float64)
+        ).mean(axis=1)
+        is_eyeball_face: NDArray[np.bool_] = np.asarray(
+            eyeball_face_w > EYEBALL_FACE_WEIGHT_MIN, dtype=np.bool_
+        )
+    else:
+        is_eyeball_face = (
+            outer_bundle.eye_region_face_mask
+            if len(outer_bundle.eye_region_face_mask) == len(base_faces)
+            else np.ones(len(base_faces), dtype=np.bool_)
+        )
 
     t_sf = np.maximum(fs[trained_binding], 1e-6)
     t_pos = fc[trained_binding] + np.einsum(
@@ -327,99 +346,98 @@ def fuse_trained_apertures_with_p0_skin(
     le_w = outer_bundle.left_eye_world.astype(np.float64)
     re_w = outer_bundle.right_eye_world.astype(np.float64)
     w_eye_t, w_le_t, w_re_t = evaluate_wet_palpebral_aperture_weight(t_pos, le_w, re_w)
-    w_eye_b, _, _ = evaluate_wet_palpebral_aperture_weight(b_pos, le_w, re_w)
+    # Use a slightly tighter non-eyeball cutout (7.5mm x 2.6mm) on P0 eyelid/canthus splats so
+    # P0's medial caruncle, lateral canthus, and lower waterline overlap seamlessly with zero gap.
+    w_eye_b, _, _ = evaluate_wet_palpebral_aperture_weight(
+        b_pos,
+        le_w,
+        re_w,
+        half_width_m=0.0072,
+        half_height_m=0.0023,
+    )
 
-    # 1. Harmonize trained wet-eye exposure gently against P0 periorbital brightness per eye
-    t_dc_adj = trained_dc.copy()
-    t_rgb = np.clip(0.5 + SH0_C0 * trained_dc.astype(np.float64), 0.0, 1.0)
-    b_rgb = np.clip(0.5 + SH0_C0 * outer_bundle.inner_dc.astype(np.float64), 0.0, 1.0)
-    for ec, w_single in ((le_w, w_le_t), (re_w, w_re_t)):
-        ring_t = (
-            (np.abs(t_pos[:, 0] - ec[0]) < 0.013)
-            & (np.abs(t_pos[:, 1] - ec[1]) < 0.0065)
-            & (w_single < 0.35)
-            & (trained_opacity > 0.05)
-        )
-        ring_b = (
-            (np.abs(b_pos[:, 0] - ec[0]) < 0.013)
-            & (np.abs(b_pos[:, 1] - ec[1]) < 0.0065)
-            & (outer_bundle.inner_opacity > 0.05)
-        )
-        sel_eye = w_single > 0.01
-        if int(np.sum(ring_t)) >= 20 and int(np.sum(ring_b)) >= 20 and np.any(sel_eye):
-            med_t = np.maximum(np.median(t_rgb[ring_t], axis=0), 0.12)
-            med_b = np.median(b_rgb[ring_b], axis=0)
-            gain = np.clip(med_b / med_t, 0.92, 1.16)
-            # Preserve deep dark pupil/iris core while lifting sclera & canthus shadow to match P0
-            luma_s = (
-                0.299 * t_rgb[sel_eye, 0] + 0.587 * t_rgb[sel_eye, 1] + 0.114 * t_rgb[sel_eye, 2]
-            )
-            sclera_blend = smooth_step_cos((luma_s - 0.14) / 0.18)[:, None]
-            eff_gain = 1.0 + sclera_blend * (gain[None, :] - 1.0)
-            rgb_new = np.clip(t_rgb[sel_eye] * eff_gain, 0.0, 1.0)
-            t_dc_adj[sel_eye] = ((rgb_new - 0.5) / SH0_C0).astype(np.float32)
-
-    # 2. Extract trained wet-eye splats with tight cornea normal & scale clamp
+    # 1. Extract ONLY eyeball-bound trained wet-eye splats strictly inside the palpebral slit
+    #    (never top/bottom eyeball poles that could poke through upper/lower eyelids at +/-20 deg!)
+    t_is_eyeball = is_eyeball_face[trained_binding]
     t_is_teeth = is_teeth_face[trained_binding]
-    eye_keep_w = np.where(~t_is_teeth, w_eye_t, 0.0)
+    eye_keep_w = np.where(t_is_eyeball & (~t_is_teeth), w_eye_t, 0.0)
     raw_op_t = np.clip(trained_opacity.astype(np.float64), 0.0, 0.999999)
     eff_op_eye = np.where(eye_keep_w <= 1e-4, 0.0, 1.0 - np.power(1.0 - raw_op_t, eye_keep_w))
     keep_t_eye = eff_op_eye >= MIN_EXPORT_INNER_OPACITY
 
+    t_dc_clean = trained_dc.copy()
+    t_sh_clean = trained_sh_rest_cm.copy()
+    t_rgb = np.clip(0.5 + SH0_C0 * trained_dc.astype(np.float64), 0.0, 1.0)
+    t_luma = 0.299 * t_rgb[:, 0] + 0.587 * t_rgb[:, 1] + 0.114 * t_rgb[:, 2]
+
+    for ec, w_single in ((le_w, w_le_t), (re_w, w_re_t)):
+        eb_here = keep_t_eye & (
+            (np.abs(t_pos[:, 0] - ec[0]) < 0.013) & (np.abs(t_pos[:, 1] - ec[1]) < 0.007)
+        )
+        dark_iris = eb_here & (t_luma < 0.16) & (trained_opacity > 0.25)
+        if int(np.sum(dark_iris)) >= 16:
+            icx = float(np.median(t_pos[dark_iris, 0]))
+            icy = float(np.median(t_pos[dark_iris, 1]))
+            iris_med_rgb = np.clip(np.median(t_rgb[dark_iris], axis=0), 0.03, 0.11)
+        else:
+            icx = float(ec[0])
+            icy = float(ec[1]) + PALPEBRAL_SLIT_Y_OFFSET_M
+            iris_med_rgb = np.array([0.065, 0.045, 0.038], dtype=np.float64)
+
+        r_from_iris = np.hypot(t_pos[:, 0] - icx, (t_pos[:, 1] - icy) * 1.12)
+        # Suppress smeared ringlight/window glare blobs inside the 4.0mm dark iris core while
+        # preserving one tiny crisp natural specular catchlight at (+0.9mm, +0.7mm)!
+        catch_r = np.hypot(t_pos[:, 0] - (icx - 0.0009), t_pos[:, 1] - (icy + 0.0007))
+        in_glare = (
+            eb_here
+            & (r_from_iris < IRIS_GLARE_SUPPRESS_RADIUS_M)
+            & (t_luma > 0.18)
+            & (catch_r > 0.00055)
+        )
+        if np.any(in_glare):
+            blend_dark = (1.0 - smooth_step_cos((r_from_iris[in_glare] - 0.0028) / 0.0014))[:, None]
+            fixed_rgb = blend_dark * iris_med_rgb[None, :] + (1.0 - blend_dark) * np.minimum(
+                t_rgb[in_glare], 0.26
+            )
+            t_dc_clean[in_glare] = ((fixed_rgb - 0.5) / SH0_C0).astype(np.float32)
+            t_sh_clean[in_glare] = 0.0
+
+        # Gently cap over-bright neon-white sclera splats (> 0.72) to natural warm sclera tone
+        bright_sclera = eb_here & (r_from_iris >= IRIS_GLARE_SUPPRESS_RADIUS_M) & (t_luma > 0.68)
+        if np.any(bright_sclera):
+            scale_s = (0.68 / np.maximum(t_luma[bright_sclera], 0.68))[:, None]
+            scl_rgb = np.clip(
+                t_rgb[bright_sclera] * scale_s * np.array([[1.0, 0.96, 0.93]]), 0.0, 0.72
+            )
+            t_dc_clean[bright_sclera] = ((scl_rgb - 0.5) / SH0_C0).astype(np.float32)
+            t_sh_clean[bright_sclera] *= 0.25
+
+        # Keep tiny crisp natural catchlight soft (never harsh neon white)
+        in_catch = eb_here & (catch_r <= 0.00055) & (t_luma > 0.52)
+        if np.any(in_catch):
+            c_rgb = np.minimum(t_rgb[in_catch], 0.52)
+            t_dc_clean[in_catch] = ((c_rgb - 0.5) / SH0_C0).astype(np.float32)
+        del w_single
+
     eye_xyz = trained_local_xyz[keep_t_eye].copy()
     eye_sf = t_sf[keep_t_eye].astype(np.float32)
-    eye_m_xyz = eye_xyz * eye_sf[:, None]
-    eye_m_xyz[:, 1] = np.clip(eye_m_xyz[:, 1], -0.0030, MAX_EXPORT_EYE_OUTWARD_NORMAL_M)
-    eye_xyz = (eye_m_xyz / eye_sf[:, None]).astype(np.float32)
     eye_sc = np.minimum(
         trained_local_scale[keep_t_eye],
         (MAX_EXPORT_EYE_WORLD_SCALE_M / eye_sf)[:, None],
     ).astype(np.float32)
 
-    # 3. Extract trained teeth splats with natural upper-lip ambient-occlusion shading
-    trained_teeth_mask = t_is_teeth & (trained_opacity >= MIN_EXPORT_INNER_OPACITY)
-    has_trained_teeth = int(np.sum(trained_teeth_mask)) >= 64
-
     parts_xyz: list[NDArray[np.float32]] = [eye_xyz]
     parts_rot: list[NDArray[np.float32]] = [trained_local_rot_wxyz[keep_t_eye]]
     parts_sc: list[NDArray[np.float32]] = [eye_sc]
     parts_op: list[NDArray[np.float32]] = [eff_op_eye[keep_t_eye].astype(np.float32)]
-    parts_dc: list[NDArray[np.float32]] = [t_dc_adj[keep_t_eye]]
-    parts_rest: list[NDArray[np.float32]] = [trained_sh_rest_cm[keep_t_eye]]
+    parts_dc: list[NDArray[np.float32]] = [t_dc_clean[keep_t_eye]]
+    parts_rest: list[NDArray[np.float32]] = [t_sh_clean[keep_t_eye]]
     parts_bind: list[NDArray[np.int32]] = [trained_binding[keep_t_eye]]
 
-    if has_trained_teeth:
-        tt_xyz = trained_local_xyz[trained_teeth_mask].copy()
-        tt_sf = t_sf[trained_teeth_mask].astype(np.float32)
-        tt_m = tt_xyz * tt_sf[:, None]
-        tt_m[:, 1] = np.clip(tt_m[:, 1], -0.0016, 0.0007)
-        tt_xyz = (tt_m / tt_sf[:, None]).astype(np.float32)
-        tt_sc = np.minimum(
-            trained_local_scale[trained_teeth_mask],
-            (0.00145 / tt_sf)[:, None],
-        ).astype(np.float32)
-        tt_pos = t_pos[trained_teeth_mask]
-        eye_mid_x = 0.5 * (le_w[0] + re_w[0])
-        lat_ao = np.clip(1.0 - 0.30 * (np.abs(tt_pos[:, 0] - eye_mid_x) / 0.022), 0.64, 1.0)
-        z_front_t = float(np.percentile(tt_pos[:, 2], 90.0))
-        depth_ao = np.clip(
-            1.0 - 0.32 * np.maximum(0.0, z_front_t - tt_pos[:, 2]) / 0.015, 0.60, 1.0
-        )
-        tt_rgb = np.clip(t_rgb[trained_teeth_mask], 0.0, 0.82) * (lat_ao * depth_ao)[:, None]
-        tt_dc = ((tt_rgb - 0.5) / SH0_C0).astype(np.float32)
-        parts_xyz.append(tt_xyz)
-        parts_rot.append(trained_local_rot_wxyz[trained_teeth_mask])
-        parts_sc.append(tt_sc)
-        parts_op.append(trained_opacity[trained_teeth_mask])
-        parts_dc.append(tt_dc)
-        parts_rest.append(np.zeros((int(np.sum(trained_teeth_mask)), 45), dtype=np.float32))
-        parts_bind.append(trained_binding[trained_teeth_mask])
-
-    # 4. Keep 100% of FLAME-bound P0 skin, outer lips, eyebrows, eyelids & oral wall outside wet eye
-    b_is_teeth = is_teeth_face[b_bind]
-    p0_keep_w = 1.0 - w_eye_b
-    if has_trained_teeth:
-        p0_keep_w = np.where(b_is_teeth, 0.0, p0_keep_w)
+    # 2. Keep 100% of FLAME-bound P0 skin, eyelashes, eyebrows, tear troughs, outer lips, and
+    #    uniform dental arch, cutting ONLY the tight 7.2mm x 2.3mm open wet cornea window!
+    b_is_eyeball = is_eyeball_face[b_bind]
+    p0_keep_w = np.where(b_is_eyeball, 0.0, 1.0 - w_eye_b)
     raw_op_b = np.clip(outer_bundle.inner_opacity.astype(np.float64), 0.0, 0.999999)
     eff_op_b = np.where(p0_keep_w <= 1e-4, 0.0, 1.0 - np.power(1.0 - raw_op_b, p0_keep_w))
     keep_b = eff_op_b >= MIN_EXPORT_INNER_OPACITY
@@ -625,6 +643,7 @@ def export_web_bundle(
                     v_shaped_fixed.astype(np.float64) + t_orbit0.astype(np.float64)[None, :]
                 ),
                 base_faces=base_faces,
+                lbs_weights=lbs_weights,
             )
             (
                 v_shaped_out,
