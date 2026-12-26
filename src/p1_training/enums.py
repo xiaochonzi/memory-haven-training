@@ -26,7 +26,41 @@ class PipelineStage(StrEnum):
     MERGE = "merge"
     TRAIN = "train"
     EXPORT_WEB = "export-web"
+    SERVE_SPEECH = "serve-speech"
     ALL = "all"
+
+
+class SpeechDriverBackend(StrEnum):
+    """Supported neural Audio-to-FLAME 118D speech driving strategy backends."""
+
+    ARTALK = "artalk"
+    LAM_A2E = "lam_a2e"
+
+
+class SpeechEmotionStyle(StrEnum):
+    """Supported speaking emotion and style conditioning presets for FLAME speech synthesis."""
+
+    SUBJECT_NATURAL = "subject_natural"
+    SUBJECT_WARM = "subject_warm"
+    GENTLE_CARE = "gentle_care"
+    LIVELY_JOY = "lively_joy"
+
+
+class SpeechRuntimeConst(IntEnum):
+    """Audio-to-FLAME inference, resampling, and HTTP upload guard constants."""
+
+    AUDIO_SAMPLE_RATE = 16_000
+    ARTALK_NATIVE_FPS = 25
+    LAM_A2E_NATIVE_FPS = 30
+    DEFAULT_OUTPUT_FPS = 30
+    ARTALK_MOTION_DIM = 106
+    ARTALK_STYLE_FRAMES = 50
+    ARKIT_BLENDSHAPE_DIM = 52
+    FLAME_BASE_HEAD_VERTS = 5023
+    MAX_UPLOAD_BYTES = 26_214_400
+    MIN_AUDIO_SAMPLES = 4_000
+    MAX_AUDIO_SAMPLES = 960_000
+    DEFAULT_SERVER_PORT = 8788
 
 
 class FlameAssetSource(StrEnum):

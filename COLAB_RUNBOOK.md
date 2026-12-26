@@ -270,5 +270,28 @@ EOF
 - [ ] 确认 `Training complete` + `/content/work/web` 5 个 bin + N 高斯数
 - [ ] `upload_server.py + cloudflared` 把 5 个 bin 拉回本机并 sha256 校验
 - [ ] 备份旧 `avatar-360-web/public/flame/*.bin` → 覆盖 → 跑前端 5 项门禁 → ego-browser `?flame=1` 截图验收（真实鼠标点击播放）
-- [ ] 清理本地 vite / cloudflared / upload_server 后台进程
+- [ ] 清理本地临时 cloudflared / upload_server 后台进程
 - [ ] 对照 §8 判断是否真的值得替换线上产物；不满意按回滚命令恢复
+
+---
+
+## 10. 本地任意新语音 → FLAME 118D 实时推理服务（`p1-speech-server`）
+
+Colab 训练并导出 `flame_model.bin` + `gv_avatar.bin` + `drive_neutral.bin` 到 `avatar-360-web/public/flame/` 后，**任意新语音驱动无需依赖 Colab**，直接在本机 Mac（Apple Silicon `MPS` 加速，9 秒语音耗时约 `0.8–1.3s`）运行：
+
+```bash
+# 1. 安装本地语音推理依赖（首次执行一次）
+cd /Users/stone/亲人回忆/p1-training
+uv sync --extra dev --extra speech-runtime
+
+# 2.（可选）为 public/speech/*.wav 预烘焙即点即播 DRV1 预设与 speech_manifest.json
+uv run p1-speech-server --prebake-only
+
+# 3. 启动本地 Audio-to-FLAME FastAPI 服务（127.0.0.1:8788，由 Vite 自动同源代理 /api/flame-speech）
+uv run p1-speech-server --host 127.0.0.1 --port 8788
+```
+
+- **通用免手调机制（`src/p1_training/audio_to_flame.py`）**：
+  - 自动解析 `flame_model.bin`（FLAME-2023）并建立 **FLAME-2020 → FLAME-2023 唇面加权 3D 顶点岭回归投影矩阵 `T_2020_to_2023`**（唇部 3D 误差 `0.29 mm`，消除两代 FLAME PCA 基底旋转/反号导致的 `2.35 mm` 撇嘴失真）；
+  - 自动从已部署的 `drive_neutral.bin` 与 `drive_take*.bin` 提取闭嘴静息零位、正视视线角（`+3.73°`）、本人开口分布（`p95 / max jaw`）与个性化 `(50, 106)` `ARTalk` `style_motion`；
+  - 纯拓扑求解零串扰自然眨眼、温情微笑与挑眉基向量，并在静音停顿帧精确收敛至 `drive_neutral.bin`。

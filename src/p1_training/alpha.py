@@ -45,7 +45,9 @@ def generate_alpha_maps(
     if len(existing_alphas) == len(files):
         return len(existing_alphas)
 
-    model = torch.hub.load(
+    hub_load = cast(object, torch.hub.load)
+    _ = hub_load
+    model = torch.hub.load(  # type: ignore[no-untyped-call]
         "PeterL1n/RobustVideoMatting",
         "resnet50",
         trust_repo=True,

@@ -152,6 +152,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(status.model_dump_json(indent=2))
         return
 
+    if selected_stage == PipelineStage.SERVE_SPEECH:
+        from p1_training.speech_server import run_speech_server
+
+        run_speech_server(web_flame_dir=paths.web_out_dir)
+        return
+
     stages: list[PipelineStage] = (
         [
             PipelineStage.TRACK,

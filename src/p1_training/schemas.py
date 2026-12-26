@@ -6,7 +6,14 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from p1_training.enums import FlameTopologyConst, TrackingConst, TrainingConst
+from p1_training.enums import (
+    FlameTopologyConst,
+    SpeechDriverBackend,
+    SpeechEmotionStyle,
+    SpeechRuntimeConst,
+    TrackingConst,
+    TrainingConst,
+)
 
 
 class P1PipelinePaths(BaseModel):
@@ -219,4 +226,138 @@ class WebExportSummary(BaseModel):
     used_finetuned_params: bool = Field(
         ...,
         description="True when drive tracks and shape come from finetuned post-training FLAME.",
+    )
+
+
+class SpeechSynthesisOptions(BaseModel):
+    """Runtime control parameters for neural Audio-to-FLAME 118D speech synthesis."""
+
+    backend: SpeechDriverBackend = Field(
+        default=SpeechDriverBackend.ARTALK,
+        description="Neural Audio-to-FLAME strategy backend used to infer facial motion.",
+    )
+    style: SpeechEmotionStyle = Field(
+        default=SpeechEmotionStyle.SUBJECT_NATURAL,
+        description="Speaking style and emotional prosody conditioning preset.",
+    )
+    emotion_intensity: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.8,
+        description="Multiplier scaling emotional smile, brow emphasis, and prosody amplitude.",
+    )
+    enable_head_prosody: bool = Field(
+        default=True,
+        description="Fold subtle zero-mean conversational head nods into neck_pose.",
+    )
+    output_fps: int = Field(
+        default=int(SpeechRuntimeConst.DEFAULT_OUTPUT_FPS),
+        ge=15,
+        le=60,
+        description="Target output frame rate in Hz for the synthesized DRV1 track.",
+    )
+
+
+class SpeechStyleDescriptor(BaseModel):
+    """UI-facing metadata describing one selectable FLAME speaking style."""
+
+    style_id: SpeechEmotionStyle = Field(..., description="Unique emotion/style enum key.")
+    label: str = Field(..., description="Human-readable Chinese display label.")
+    badge: str = Field(..., description="Short emotion tag shown on the preset pill.")
+    description: str = Field(..., description="Concise explanation of lip/brow/smile modulation.")
+
+
+class SpeechCalibrationSummary(BaseModel):
+    """Subject-specific FLAME-2023 calibration summary derived from deployed Web binaries."""
+
+    vertex_count: int = Field(..., ge=1, description="Vertex count in loaded flame_model.bin.")
+    face_count: int = Field(..., ge=1, description="Triangle count in loaded flame_model.bin.")
+    has_exact_2020_basis_bridge: bool = Field(
+        ...,
+        description="True when FLAME-2020 -> FLAME-2023 3D vertex ridge transfer matrix is active.",
+    )
+    calibrated_frontal_pitch_deg: float = Field(
+        ..., description="Calibrated straight-ahead conjugate eyeball pitch angle in degrees."
+    )
+    subject_p95_jaw_rad: float = Field(
+        ..., ge=0.0, description="95th-percentile in-distribution jaw opening angle in radians."
+    )
+    subject_max_jaw_rad: float = Field(
+        ..., ge=0.0, description="Maximum safe in-distribution jaw opening angle in radians."
+    )
+    reference_take_count: int = Field(
+        ..., ge=0, description="Number of deployed DRV1 speaking tracks used for style anchoring."
+    )
+
+
+class SpeechHealthStatus(BaseModel):
+    """Health and capability report returned by ``GET /api/flame-speech/health``."""
+
+    status: str = Field(..., description="Service readiness label ('ok' or 'degraded').")
+    device: str = Field(..., description="Active PyTorch compute device ('mps', 'cuda', or 'cpu').")
+    default_backend: SpeechDriverBackend = Field(
+        ..., description="Recommended default Audio-to-FLAME strategy backend."
+    )
+    available_backends: list[SpeechDriverBackend] = Field(
+        ..., description="Backends whose model weights are present and ready for inference."
+    )
+    styles: list[SpeechStyleDescriptor] = Field(
+        ..., description="Available speaking emotion/style presets."
+    )
+    calibration: SpeechCalibrationSummary = Field(
+        ..., description="Loaded subject FLAME-2023 calibration metrics."
+    )
+
+
+class SpeechDriveSynthesisResponse(BaseModel):
+    """Synthesized FLAME-2023 ``DRV1`` 118D track payload returned to the WebGL2 client."""
+
+    drv1_base64: str = Field(
+        ..., description="Base64-encoded binary DRV1 file (12B header + frame_count*118 float32)."
+    )
+    frame_count: int = Field(..., ge=1, description="Number of synthesized 118D FLAME frames.")
+    fps: int = Field(..., ge=15, le=60, description="Synthesized track frame rate in Hz.")
+    duration_sec: float = Field(..., gt=0.0, description="Decoded audio duration in seconds.")
+    backend_used: SpeechDriverBackend = Field(
+        ..., description="Audio-to-FLAME strategy backend that produced this sequence."
+    )
+    style_used: SpeechEmotionStyle = Field(
+        ..., description="Speaking emotion/style applied during synthesis."
+    )
+    max_jaw_rad: float = Field(
+        ..., ge=0.0, description="Peak jaw_pose[0] opening angle in radians across the clip."
+    )
+    p95_open_mm: float = Field(
+        ..., ge=0.0, description="95th-percentile 3D inner-lip vertical opening in millimeters."
+    )
+    blink_count: int = Field(
+        ..., ge=0, description="Number of natural physiological blinks synthesized."
+    )
+    inference_ms: float = Field(
+        ..., ge=0.0, description="End-to-end audio decode + neural inference wall time in ms."
+    )
+
+
+class FlameSpeechPresetItem(BaseModel):
+    """One prebaked unseen-audio FLAME 118D speech preset served under ``/flame/``."""
+
+    preset_id: str = Field(..., description="Unique preset identifier (e.g. warm_joy).")
+    label: str = Field(..., description="Human-readable Chinese preset title.")
+    badge: str = Field(..., description="Short emotion or backend badge.")
+    style: SpeechEmotionStyle = Field(..., description="Emotion style used when synthesizing.")
+    backend: SpeechDriverBackend = Field(..., description="Neural backend used to synthesize DRV1.")
+    description: str = Field(..., description="Preset description shown in the FLAME control card.")
+    audio_url: str = Field(..., description="Public URL to the speech audio file.")
+    drv_url: str = Field(..., description="Public URL to the prebaked DRV1 binary track.")
+    duration_sec: float = Field(..., gt=0.0, description="Clip duration in seconds.")
+    frame_count: int = Field(..., ge=1, description="Frame count inside the DRV1 binary.")
+    fps: int = Field(..., ge=15, le=60, description="Frame rate of the DRV1 binary in Hz.")
+
+
+class FlameSpeechPresetManifest(BaseModel):
+    """Manifest listing instant-play unseen-audio FLAME 118D speech presets."""
+
+    version: str = Field(default="1.0.0", description="Manifest schema version.")
+    presets: list[FlameSpeechPresetItem] = Field(
+        ..., description="Ordered list of prebaked unseen-audio FLAME speech presets."
     )

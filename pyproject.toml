@@ -44,24 +44,34 @@ cuda-runtime = [
     "trimesh>=4.4.0",
     "tyro>=0.8.0",
 ]
+speech-runtime = [
+    "einops>=0.7.0",
+    "fastapi>=0.110.0",
+    "httpx>=0.27.0",
+    "python-multipart>=0.0.9",
+    "torch>=2.2.0",
+    "transformers>=4.36.0,<5.0.0",
+    "uvicorn>=0.29.0",
+]
 
 [project.scripts]
 p1-train = "p1_training.cli:main"
+p1-speech-server = "p1_training.speech_server:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/p1_training", "src/vhap", "src/gaussian_avatars"]
+packages = ["src/p1_training", "src/vhap", "src/gaussian_avatars", "src/artalk"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py310"
 src = ["src/p1_training", "tests"]
-extend-exclude = ["*.md", "src/vhap", "src/gaussian_avatars", "workspace", "assets"]
+extend-exclude = ["*.md", "src/vhap", "src/gaussian_avatars", "src/artalk", "workspace", "assets"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "UP", "B", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["p1_training", "vhap", "gaussian_avatars"]
+known-first-party = ["p1_training", "vhap", "gaussian_avatars", "artalk"]
 
 [tool.mypy]
 python_version = "3.10"
@@ -74,10 +84,10 @@ disallow_subclassing_any = false
 ignore_missing_imports = true
 mypy_path = "src"
 files = ["src/p1_training", "tests"]
-exclude = ["^src/vhap/", "^src/gaussian_avatars/", "^workspace/", "^assets/"]
+exclude = ["^src/vhap/", "^src/gaussian_avatars/", "^src/artalk/", "^workspace/", "^assets/"]
 
 [[tool.mypy.overrides]]
-module = ["vhap.*", "scene.*"]
+module = ["vhap.*", "scene.*", "artalk.*"]
 ignore_errors = true
 follow_imports = "skip"
 
