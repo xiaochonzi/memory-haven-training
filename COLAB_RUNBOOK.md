@@ -5,15 +5,14 @@
 
 ---
 
-## 0. 当前状态快照（2026-12-26 · GVA2 SH3 全 360° 孔径融合超逼真版）
+## 0. 当前状态快照（2026-12-26 · Run v3 面向任意视频的端到端拓扑解耦 GVA2 SH3 生产定版）
 
 | 项 | 状态 |
 |---|---|
-| 云端训练（Run v2） | 已在全新 Colab NVIDIA L4（23GB）跑完：5 段 24fps VHAP 跟踪 → 亚毫米 FLAME 贴合 + P0 Warm-Start `merge` → 18,000 步全分辨率 VRAM 缓存 `train.py`（最终 Loss `0.0836` / `roi 0.0351`）→ `export-web` |
-| 本地 Web 在线产物 | 已部署至 `avatar-360-web/public/flame/`（统一单文件 `GVA2` SH3 架构，**393,930 高斯点** = 内层动态面/真眼/唇齿 `43,470` + 外层 360° 刚性/颈枢发丝耳钉毛衣 `350,460`，`10,149` 三角面）：<br>• `gv_avatar.bin`：`94,543,216 B`（`sha256=d5e506feca887f24...`）<br>• `flame_model.bin`：`8,807,908 B`（`sha256=61151284ce620e7e...`，`5,158` 顶点 / `10,149` 面）<br>• `drive_neutral.bin`：`484 B`（`sha256=7ebba54034d041fb...`，严格零表情/零下颌漂移）<br>• `drive_take2.bin`：`200,140 B`（`424` 帧 24fps，`sha256=cdf41ce1006b9126...`）<br>• `drive_take5.bin`：`152,468 B`（`323` 帧 24fps，`sha256=acc327b296809c2a...`） |
-| 历史回滚备份 | `samples/current_subject/p1_eval/prev_gva2_bak/*.bin`（上一版备份）与 Colab 原始导出副本保留完好 |
-| 代码仓库状态 | `p1-training` 已推送至 GitHub `origin/master`（最新提交 `8508ef6`，`ruff` / `mypy --strict` / `pytest` 17/17 全绿） |
-| 视觉与录屏终验 | 已通过 `ego-browser` 完成 8 机位 360° 预设（`0°` 特写/半身、`45°`、`90°`、`180°`、`270°`、`+22°`、`-12°`）与 `take_0002` / `take_0005` 动态说话 `.mp4` 逐帧验收（归档于 `samples/current_subject/p1_eval/screens_gva2_final/`） |
+| 云端训练（Run v3） | 已在全新 Colab NVIDIA L4（23GB，容器 `38d624a4ff20`）端到端跑通：<br>1) 5 段 24fps 70 点（68 STAR + 2 亚像素瞳孔注视点）两阶段粗到细追踪（全部通过 `[TrackGate]`：`take_0002` 最大张口 `32.2 mm / 0.1405 rad`、`take_0003` `40.7 mm / 0.2752 rad`、`take_0004` `27.3 mm / 0.1169 rad`、`take_0005` `31.9 mm / 0.1348 rad`）<br>2) 拓扑语义 `outer_shell.npz`（`344,433` 外壳点 + `42,645` 拓扑热启动内层点 + 眼球 `J_3, J_4` 环绕俯仰角估计 `L=+7.89°, R=+6.40°`）与 `2,724` 全画幅帧（`210` 环绕 + `2,514` 动态）合并<br>3) `24,000` 步 `1080×1920`（`-r 1`）端到端训练（启用 `VRAMCache`、`SequenceLightingAdapter` 分段光照解耦、`WeightedRandomSampler` 开口重要性采样、解锁 `eyes_pose[0]`，`roi` 损失降至 `0.028`） |
+| 本地 Web 在线产物 | 已部署至 `avatar-360-web/public/flame/`（零孔径打洞补丁、零手写假牙贴片，**519,727 高斯点** = 内层动态面/真眼/实训上下牙列与口腔黏膜 `175,294` + 外层 360° 刚性/颈枢发丝耳钉毛衣 `344,433`，`10,149` 三角面）：<br>• `gv_avatar.bin`：`124,734,496 B`（`sha256=189f286f48718a055379c63223f160f6994ba6a12c9d2a166ff9ab4ff769103b`）<br>• `flame_model.bin`：`8,807,908 B`（`sha256=726814ea51b27194fe2ee26c70cc509d998c439b22e40ed2f4c7641dfe63bff2`，`5,158` 顶点 / `10,149` 面）<br>• `drive_neutral.bin`：`484 B`（`sha256=7629c8fe08a93724fd225cb6ee47e8d7c3368a7af4002d06fa001b19e4f8bf40`，基于动态正视帧标定 `+3.73°` 共轭正视注视角）<br>• `drive_take2.bin`：`199,668 B`（`423` 帧 24fps，`sha256=4f60935013406f6bd8dd3a0c0e0d294c00b5501d2db3d1961668c7b6be9452fd`）<br>• `drive_take5.bin`：`151,524 B`（`321` 帧 24fps，`sha256=a33df5bf4206e415990cfa4e5526319b5136745dc993bcc445b9b1d8869b3e52`） |
+| 代码仓库状态 | `p1-training` 已推送至 GitHub `origin/master`（`ruff` / `mypy --strict` / `pytest` 23/23 全绿） |
+| 视觉与录屏终验 | 已通过 `ego-browser` 完成 8 机位 360° 预设、`take_0002` / `take_0005` 动态说话 `.mp4` 逐帧录屏以及与实拍真值帧并排对比终审（归档于 `samples/current_subject/p1_eval/screens_gva2_final/`） |
 
 ---
 

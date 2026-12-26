@@ -935,7 +935,12 @@ def build_outer_shell_bundle(
     # so buried dark filler splats inside the skull/chin/mouth never revive in outer_shell!
     w_perim = evaluate_inner_face_weight(pos_f64, anatomy)
     tang_limit = np.where(lip_parting_zone, 0.0085, 0.0055)
-    w_depth = smooth_step_cos((noff_m_all - (-0.0046)) / 0.0018)
+    inward_floor = np.where(
+        lip_parting_zone | topo.eyeball_faces[nearest_fid],
+        -0.0046,
+        -0.0024,
+    )
+    w_depth = smooth_step_cos((noff_m_all - inward_floor) / 0.0014)
     w_tang = 1.0 - smooth_step_cos((toff_m_all - tang_limit) / 0.0022)
 
     p0_w_in = np.clip(w_perim * w_depth * w_tang, 0.0, 1.0)

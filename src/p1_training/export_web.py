@@ -2,8 +2,9 @@
 
 Exports the genuine end-to-end GPU-trained inner FLAME Gaussians (eyeballs, eyelids, lips, teeth,
 oral mucosa, and inner facial skin) co-rasterized with the P0 360-degree outer shell into a single
-unified ``gv_avatar.bin`` (``GVA2`` SH3) and extended ``flame_model.bin`` (``FLM1``), with zero
-post-hoc hole-punching or synthetic teeth overlays.
+unified ``gv_avatar.bin`` (``GVA2`` SH3) and extended ``flame_model.bin`` (``FLM1``), enforcing
+3D Partition-of-Unity opacity, flush perimeter manifold alignment, subsurface filler rejection,
+perimeter radiance harmonization, and subject-calibrated straight-ahead viewer eye contact.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from typing import cast
 import numpy as np
 from numpy.typing import NDArray
 from scipy.ndimage import gaussian_filter1d
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from p1_training.assets import require_flame_assets
@@ -27,9 +29,13 @@ from p1_training.enums import (
     TrainingConst,
     WebBinaryMagic,
 )
+from p1_training.flame_topology import resolve_topology_for_mesh
 from p1_training.outer_shell import (
+    SH0_C0,
     OuterShellBundle,
     compute_triangle_frames,
+    derive_inner_face_anatomy,
+    evaluate_inner_face_weight,
     load_outer_shell_npz,
 )
 from p1_training.schemas import MergeManifest, P1PipelinePaths, WebExportSummary
@@ -40,15 +46,23 @@ LEGACY_WEB_TAKE_FILENAMES: dict[str, str] = {
 }
 
 MIN_EXPORT_INNER_OPACITY: float = 0.008
-MAX_EXPORT_WORLD_SCALE_M: float = 0.0028
-MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0020
-MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0012
-MAX_EXPORT_SKIN_OUTWARD_NORMAL_M: float = 0.0014
+MAX_EXPORT_WORLD_SCALE_M: float = 0.0055
+MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0022
+MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0014
+MAX_EXPORT_SKIN_OUTWARD_NORMAL_M: float = 0.0035
 MAX_EXPORT_INWARD_NORMAL_M: float = -0.0140
-MAX_EXPORT_TANGENTIAL_M: float = 0.0075
+PERIMETER_HALO_WEIGHT_MAX: float = 0.82
+PERIMETER_DARK_BLEED_LUMA_MAX: float = 0.41
+PERIMETER_WHITE_MATTE_LUMA_MIN: float = 0.90
+PERIMETER_OPACITY_GAMMA: float = 0.85
+PERIMETER_MANIFOLD_WEIGHT_MAX: float = 0.92
+MAX_EXPORT_TANGENTIAL_M: float = 0.0085
 NECK_NOD_DAMPING: float = 0.55
 MAX_NECK_NOD_RAD: float = 0.115
 MAX_EYES_POSE_RAD: float = 0.085
+MAX_FRONTAL_GAZE_PITCH_RAD: float = 0.090
+MIN_FRONTAL_GAZE_PITCH_RAD: float = -0.040
+NEUTRAL_CALM_EXPR_BLEND: float = 0.55
 
 
 def pack_flame_model_bytes(
@@ -164,14 +178,41 @@ def extend_flame_tensors_with_outer_anchors(
     return v_ext, expr_ext, pose_ext, jreg_ext, lbs_ext, faces_ext
 
 
+def derive_subject_frontal_eyes_pose(
+    all_118: NDArray[np.float32],
+    start_dynamic_ts: int = 1,
+) -> NDArray[np.float32]:
+    """Estimate conjugate camera-facing ``eyes_pose`` ``(6,)`` from dynamic speaking frames.
+
+    FLAME's canonical ``eyes_pose = 0`` axis can differ by 3-5 degrees vertically from a subject's
+    natural Frankfurt head pitch. Taking the conjugate-symmetric median pitch of camera-facing
+    dynamic frames aligns both eyeballs directly with the viewer camera without exposing lower
+    sclera crescents.
+    """
+    n_expr = int(FlameTopologyConst.NUM_EXPR_PARAMS)
+    if len(all_118) <= start_dynamic_ts:
+        return np.zeros(6, dtype=np.float32)
+    dyn_eyes = np.asarray(all_118[start_dynamic_ts:, n_expr + 9 : n_expr + 15], dtype=np.float64)
+    med = np.median(dyn_eyes, axis=0)
+    pitch_front = float(
+        np.clip(
+            0.5 * (med[0] + med[3]),
+            MIN_FRONTAL_GAZE_PITCH_RAD,
+            MAX_FRONTAL_GAZE_PITCH_RAD,
+        )
+    )
+    return np.array([pitch_front, 0.0, 0.0, pitch_front, 0.0, 0.0], dtype=np.float32)
+
+
 def stabilize_dynamic_drive_track(
     raw_frames_118: NDArray[np.float32],
     canonical_translation: NDArray[np.float32],
+    frontal_eyes_pose: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float32]:
     """Anchor a dynamic speech track to the canonical neck pivot with zero torso bobbing.
 
     Preserves 100% crisp jaw opening and lip phoneme peaks, folds relative conversational head nod
-    into ``neck_pose``, and centers mean ``eyes_pose`` around straight-ahead viewer eye contact.
+    into ``neck_pose``, and centers mean ``eyes_pose`` around the subject's camera-facing gaze.
     """
     n_frames = int(raw_frames_118.shape[0])
     if n_frames == 0:
@@ -182,6 +223,11 @@ def stabilize_dynamic_drive_track(
     rot_slice = out[:, n_expr : n_expr + 3]
     neck_slice = out[:, n_expr + 3 : n_expr + 6]
     eyes_slice = out[:, n_expr + 9 : n_expr + 15]
+    eyes_base = (
+        np.asarray(frontal_eyes_pose, dtype=np.float64).reshape(1, 6)
+        if frontal_eyes_pose is not None
+        else np.zeros((1, 6), dtype=np.float64)
+    )
 
     r_rot = Rotation.from_rotvec(rot_slice).as_matrix()
     r_neck = Rotation.from_rotvec(neck_slice).as_matrix()
@@ -200,13 +246,11 @@ def stabilize_dynamic_drive_track(
         omega = gaussian_filter1d(omega, sigma=1.1, axis=0, mode="nearest")
     neck_stab = MAX_NECK_NOD_RAD * np.tanh((NECK_NOD_DAMPING * omega) / MAX_NECK_NOD_RAD)
 
+    eyes_delta = eyes_slice - np.median(eyes_slice, axis=0, keepdims=True)
     if n_frames >= 5:
         out[:, :n_expr] = gaussian_filter1d(out[:, :n_expr], sigma=0.25, axis=0, mode="nearest")
-        eyes_centered = eyes_slice - np.median(eyes_slice, axis=0, keepdims=True)
-        eyes_smooth = gaussian_filter1d(eyes_centered, sigma=0.9, axis=0, mode="nearest")
-    else:
-        eyes_smooth = eyes_slice - np.median(eyes_slice, axis=0, keepdims=True)
-    eyes_stab = MAX_EYES_POSE_RAD * np.tanh(eyes_smooth / MAX_EYES_POSE_RAD)
+        eyes_delta = gaussian_filter1d(eyes_delta, sigma=0.9, axis=0, mode="nearest")
+    eyes_stab = eyes_base + MAX_EYES_POSE_RAD * np.tanh(eyes_delta / MAX_EYES_POSE_RAD)
 
     out[:, n_expr : n_expr + 3] = 0.0
     out[:, n_expr + 3 : n_expr + 6] = neck_stab
@@ -242,15 +286,13 @@ def derive_calm_frontal_neutral_row(
     canonical_translation: NDArray[np.float32],
     start_dynamic_ts: int = 1,
 ) -> NDArray[np.float32]:
-    """Construct ``(1, 118)`` straight-ahead neutral rest state from calm closed-mouth frames.
-
-    Sets ``rotation = 0, neck_pose = 0, jaw_pose = 0, eyes_pose = 0`` (canonical straight-ahead
-    FLAME gaze!) and blends a gentle 35% of the calmest closed-mouth dynamic frame's ``expr`` so
-    upper eyelids sit at natural straight-ahead open alertness while lips stay 100% closed at rest.
-    """
+    """Construct ``(1, 118)`` straight-ahead neutral rest state from calm closed-mouth frames."""
     stride = int(FlameTopologyConst.DRIVE_STRIDE)
     n_expr = int(FlameTopologyConst.NUM_EXPR_PARAMS)
     neutral_row = np.zeros((1, stride), dtype=np.float32)
+    neutral_row[0, n_expr + 9 : n_expr + 15] = derive_subject_frontal_eyes_pose(
+        all_118, start_dynamic_ts=start_dynamic_ts
+    )
     neutral_row[0, n_expr + 15 : n_expr + 18] = np.asarray(
         canonical_translation, dtype=np.float32
     ).reshape(3)
@@ -258,7 +300,10 @@ def derive_calm_frontal_neutral_row(
     if len(all_118) > start_dynamic_ts:
         dyn = all_118[start_dynamic_ts:]
         jaw_mag = np.linalg.norm(dyn[:, n_expr + 6 : n_expr + 9], axis=1)
-        eyes_mag = np.linalg.norm(dyn[:, n_expr + 9 : n_expr + 15], axis=1)
+        eyes_mag = np.linalg.norm(
+            dyn[:, n_expr + 9 : n_expr + 15] - neutral_row[0, n_expr + 9 : n_expr + 15][None, :],
+            axis=1,
+        )
         expr_mag = np.linalg.norm(dyn[:, :n_expr], axis=1)
         calm_mask = (jaw_mag <= float(np.percentile(jaw_mag, 20.0)) + 1e-4) & (
             eyes_mag <= float(np.percentile(eyes_mag, 50.0)) + 1e-4
@@ -266,8 +311,354 @@ def derive_calm_frontal_neutral_row(
         if int(np.sum(calm_mask)) >= 4:
             calm_expr = np.median(dyn[calm_mask, :n_expr], axis=0)
             if float(np.linalg.norm(calm_expr)) <= max(3.5, float(np.median(expr_mag))):
-                neutral_row[0, :n_expr] = (0.35 * calm_expr).astype(np.float32)
+                neutral_row[0, :n_expr] = (NEUTRAL_CALM_EXPR_BLEND * calm_expr).astype(np.float32)
     return neutral_row
+
+
+def _eval_frontal_sh3_rgb(
+    world_xyz: NDArray[np.float64],
+    dc: NDArray[np.float32],
+    sh_rest_cm: NDArray[np.float32],
+) -> NDArray[np.float64]:
+    """Evaluate GraphDECO SH0..SH3 RGB radiance from a canonical frontal camera ``(0, 0, 0.78)``."""
+    if len(world_xyz) == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    rel = world_xyz - np.array([[0.0, 0.01, 0.78]], dtype=np.float64)
+    dir_w = rel / np.maximum(np.linalg.norm(rel, axis=1, keepdims=True), 1e-9)
+    x_c, y_c, z_c = dir_w[:, 0], dir_w[:, 1], dir_w[:, 2]
+    xx, yy, zz = x_c * x_c, y_c * y_c, z_c * z_c
+    xy, xz, yz = x_c * y_c, x_c * z_c, y_c * z_c
+    basis = np.column_stack(
+        [
+            -0.4886025119029199 * y_c,
+            0.4886025119029199 * z_c,
+            -0.4886025119029199 * x_c,
+            1.0925484305920792 * xy,
+            -1.0925484305920792 * yz,
+            0.31539156525252005 * (2.0 * zz - xx - yy),
+            -1.0925484305920792 * xz,
+            0.5462742152960396 * (xx - yy),
+            -0.5900435899266435 * y_c * (3.0 * xx - yy),
+            2.890611442640554 * xy * z_c,
+            -0.4570457994644658 * y_c * (4.0 * zz - xx - yy),
+            0.3731763325901154 * z_c * (2.0 * zz - 3.0 * xx - 3.0 * yy),
+            -0.4570457994644658 * x_c * (4.0 * zz - xx - yy),
+            1.445305721320277 * z_c * (xx - yy),
+            -0.5900435899266435 * x_c * (xx - 3.0 * yy),
+        ]
+    )
+    sh_3_15 = sh_rest_cm.reshape(-1, 3, 15).astype(np.float64)
+    rgb = 0.5 + SH0_C0 * dc.astype(np.float64) + np.einsum("nci,ni->nc", sh_3_15, basis)
+    return cast(NDArray[np.float64], np.clip(rgb, 0.0, 1.0))
+
+
+def load_trained_inner_ply_numpy(
+    ply_path: Path,
+) -> tuple[
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.int32],
+]:
+    """Parse GaussianAvatars ``point_cloud.ply`` into raw activated NumPy arrays on CPU."""
+    ply_bytes = ply_path.read_bytes()
+    marker = b"end_header\n"
+    hdr_end = ply_bytes.index(marker) + len(marker)
+    type_map = {"float": "<f4", "int": "<i4", "uint": "<u4", "uchar": "u1", "double": "<f8"}
+    props: list[tuple[str, str]] = []
+    n_verts = 0
+    in_vert = False
+    for line in ply_bytes[:hdr_end].decode("ascii").splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == "element":
+            in_vert = parts[1] == "vertex"
+            if in_vert:
+                n_verts = int(parts[2])
+        elif in_vert and len(parts) >= 3 and parts[0] == "property":
+            props.append((parts[2], type_map[parts[1]]))
+
+    verts = np.frombuffer(ply_bytes, dtype=np.dtype(props), count=n_verts, offset=hdr_end)
+    local_xyz = np.column_stack([verts["x"], verts["y"], verts["z"]]).astype(np.float32)
+    rot = np.column_stack([verts["rot_0"], verts["rot_1"], verts["rot_2"], verts["rot_3"]]).astype(
+        np.float32
+    )
+    rot = (rot / np.maximum(np.linalg.norm(rot, axis=1, keepdims=True), 1e-12)).astype(np.float32)
+    local_scale = np.exp(
+        np.column_stack([verts["scale_0"], verts["scale_1"], verts["scale_2"]]).astype(np.float32)
+    ).astype(np.float32)
+    raw_op = np.asarray(verts["opacity"], dtype=np.float32)
+    opacity = (1.0 / (1.0 + np.exp(-np.clip(raw_op, -20.0, 20.0)))).reshape(-1).astype(np.float32)
+    dc = np.column_stack([verts["f_dc_0"], verts["f_dc_1"], verts["f_dc_2"]]).astype(np.float32)
+    rest_cols = [np.asarray(verts[f"f_rest_{i}"], dtype=np.float32) for i in range(45)]
+    # GaussianAvatars PLY stores f_rest in channel-major (3, 15) flattened order
+    sh_rest_cm = np.column_stack(rest_cols).reshape(n_verts, 45).astype(np.float32)
+    field_names = verts.dtype.names or ()
+    bind_field = "binding_0" if "binding_0" in field_names else "binding"
+    binding = np.rint(np.asarray(verts[bind_field], dtype=np.float64)).astype(np.int32)
+    return local_xyz, rot, local_scale, opacity, dc, sh_rest_cm, binding
+
+
+def harmonize_trained_inner_with_outer_shell(
+    *,
+    local_xyz: NDArray[np.float32],
+    local_rot_wxyz: NDArray[np.float32],
+    local_scale: NDArray[np.float32],
+    opacity: NDArray[np.float32],
+    dc: NDArray[np.float32],
+    sh_rest_cm: NDArray[np.float32],
+    binding: NDArray[np.int32],
+    v_shaped_fixed: NDArray[np.float32],
+    base_faces: NDArray[np.int32],
+    j_regressor: NDArray[np.float32],
+    lbs_weights: NDArray[np.float32],
+    canonical_translation: NDArray[np.float32],
+    outer_bundle: OuterShellBundle | None,
+) -> tuple[
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.int32],
+]:
+    """Enforce 3D Partition of Unity, flush perimeter manifold alignment, & color harmonization.
+
+    Universal across any arbitrary subject and input video:
+    1. Preserves 100% of trained central-face Gaussians watertight (zero central hole-punching).
+    2. Applies complementary optical-depth Partition-of-Unity opacity ``w_in`` matching
+       ``outer_shell``'s ``1 - w_in``, rejecting monocular RVM white-matte and dark hair/shadow
+       halo splats along the outer perimeter (evaluated on full frontal SH3 radiance while
+       protecting the eyebrow arch).
+    3. Snaps outer-perimeter ``exterior_skin_faces`` smoothly flush onto the P0 ``outer_shell`` 3D
+       manifold so side-profile views (90/270 deg) have zero forehead/temple step shelf.
+    4. Harmonizes exterior-skin RGB radiance across the ``0.20 < w_in < 0.85`` overlap band while
+       keeping eyeball sclera/iris, teeth, and inner oral mucosa colors 100% pure.
+    """
+    v_base_f64 = v_shaped_fixed.astype(np.float64)
+    t0_f64 = canonical_translation.astype(np.float64).reshape(3)
+    v_world0 = v_base_f64 + t0_f64[None, :]
+    f_centers, f_mats, base_face_scales = compute_triangle_frames(v_world0, base_faces)
+    topo = resolve_topology_for_mesh(base_faces, lbs_weights.astype(np.float64))
+
+    sf_inner = np.maximum(base_face_scales[binding], 1e-5).astype(np.float32)
+    is_eye_b = (
+        outer_bundle.eye_region_face_mask[binding]
+        if outer_bundle is not None and len(outer_bundle.eye_region_face_mask) > 0
+        else (topo.eyeball_faces[binding] | topo.eyelid_faces[binding])
+    )
+    is_ext_skin = topo.exterior_skin_faces[binding]
+    is_internal_cavity = (
+        topo.eyeball_faces[binding] | topo.inner_mouth_faces[binding] | topo.teeth_faces[binding]
+    )
+
+    # 1. Preserve trained central-face tangent & normal scales intact (only guard runaway outliers)
+    world_sc = local_scale.astype(np.float64) * sf_inner[:, None].astype(np.float64)
+    max_sc_m = np.where(is_eye_b, MAX_EXPORT_EYE_WORLD_SCALE_M, MAX_EXPORT_WORLD_SCALE_M)
+    world_sc = np.minimum(world_sc, max_sc_m[:, None])
+    local_scale_out = (world_sc / sf_inner[:, None].astype(np.float64)).astype(np.float32)
+
+    metric_xyz = local_xyz.astype(np.float64) * sf_inner[:, None].astype(np.float64)
+    max_out_n = np.where(
+        is_eye_b, MAX_EXPORT_EYE_OUTWARD_NORMAL_M, MAX_EXPORT_SKIN_OUTWARD_NORMAL_M
+    )
+    min_in_n = np.where(is_eye_b, -0.0038, MAX_EXPORT_INWARD_NORMAL_M)
+    metric_xyz[:, 1] = np.clip(metric_xyz[:, 1], min_in_n, max_out_n)
+    tang_norm = np.hypot(metric_xyz[:, 0], metric_xyz[:, 2])
+    max_tang = np.where(is_eye_b, 0.0045, MAX_EXPORT_TANGENTIAL_M)
+    over_t = tang_norm > max_tang
+    if np.any(over_t):
+        t_shrink = max_tang[over_t] / np.maximum(tang_norm[over_t], 1e-7)
+        metric_xyz[over_t, 0] *= t_shrink
+        metric_xyz[over_t, 2] *= t_shrink
+
+    op_out = opacity.astype(np.float64).copy()
+    dc_out = dc.astype(np.float32).copy()
+    sh_out = sh_rest_cm.astype(np.float32).copy()
+
+    # 2. Partition-of-Unity perimeter taper, flush 3D manifold snap, & radiance harmonization
+    if outer_bundle is not None and len(outer_bundle.outer_local_xyz) > 0:
+        anatomy = derive_inner_face_anatomy(
+            v_neutral_world=v_world0,
+            v_shaped=v_base_f64,
+            j_regressor=j_regressor.astype(np.float64),
+            lbs_weights=lbs_weights.astype(np.float64),
+            neutral_translation=t0_f64,
+        )
+        w_xyz = f_centers[binding] + np.einsum("nij,nj->ni", f_mats[binding], metric_xyz)
+        w_in = np.ones(len(binding), dtype=np.float64)
+        non_cav = ~is_internal_cavity
+        if np.any(non_cav):
+            w_in[non_cav] = evaluate_inner_face_weight(w_xyz[non_cav], anatomy)
+
+        in_rgb_raw = _eval_frontal_sh3_rgb(w_xyz, dc_out, sh_out)
+        in_luma_raw = 0.299 * in_rgb_raw[:, 0] + 0.587 * in_rgb_raw[:, 1] + 0.114 * in_rgb_raw[:, 2]
+
+        # Protect eyes (including lateral canthus/lashes) and eyebrows; reject lateral RVM white
+        # matte halos (low-saturation white > 0.835 on lateral silhouette) & sub-lash dark bleed.
+        eye_x = float(anatomy.eye_mid[0])
+        eye_y = float(anatomy.eye_mid[1])
+        lat_dist = np.abs(w_xyz[:, 0] - eye_x)
+        rgb_max = np.max(in_rgb_raw, axis=1)
+        rgb_min = np.min(in_rgb_raw, axis=1)
+        in_sat = (rgb_max - rgb_min) / np.maximum(rgb_max, 1e-4)
+
+        in_eye_or_brow = (
+            (w_xyz[:, 1] >= eye_y - 0.0050)
+            & (w_xyz[:, 1] <= eye_y + 0.030)
+            & (lat_dist <= 0.86 * anatomy.interocular_m)
+        )
+        is_lateral_white_matte = (
+            is_ext_skin
+            & ((lat_dist > 0.66 * anatomy.interocular_m) | (w_in < 0.88))
+            & (
+                (in_luma_raw > PERIMETER_WHITE_MATTE_LUMA_MIN)
+                | ((in_luma_raw > 0.800) & (in_sat < 0.21))
+                | (
+                    (lat_dist > 0.68 * anatomy.interocular_m)
+                    & (w_xyz[:, 1] < eye_y - 0.012)
+                    & (in_luma_raw > 0.715)
+                    & (in_sat < 0.25)
+                )
+            )
+        )
+        is_lateral_dark_bleed = (
+            is_ext_skin
+            & (w_in < PERIMETER_HALO_WEIGHT_MAX)
+            & (~in_eye_or_brow)
+            & (w_xyz[:, 1] <= eye_y + 0.024)
+            & (in_luma_raw < PERIMETER_DARK_BLEED_LUMA_MAX)
+        )
+        op_out[is_lateral_white_matte | is_lateral_dark_bleed] = 0.0
+
+        # Complementary optical-depth Partition-of-Unity opacity matching outer_shell (1 - w_in)
+        raw_a = np.clip(op_out, 0.0, 0.999999)
+        op_out = np.where(
+            w_in <= 1e-5,
+            0.0,
+            1.0 - np.power(1.0 - raw_a, np.power(w_in, PERIMETER_OPACITY_GAMMA)),
+        )
+
+        # Reconstruct neutral world positions of P0 outer_shell splats
+        v_ext_0, _, _, _, _, faces_ext_0 = extend_flame_tensors_with_outer_anchors(
+            v_shaped_fixed=v_shaped_fixed,
+            expr_dirs=np.zeros((1, len(v_shaped_fixed) * 3), dtype=np.float32),
+            posedirs=np.zeros((1, len(v_shaped_fixed) * 3), dtype=np.float32),
+            j_regressor=j_regressor,
+            lbs_weights=lbs_weights,
+            faces=base_faces,
+            outer_bundle=outer_bundle,
+        )
+        c_ext, m_ext, s_ext = compute_triangle_frames(
+            v_ext_0.astype(np.float64) + t0_f64[None, :], faces_ext_0
+        )
+        ob_bind = outer_bundle.outer_binding
+        out_xyz = c_ext[ob_bind] + s_ext[ob_bind, None] * np.einsum(
+            "nij,nj->ni", m_ext[ob_bind], outer_bundle.outer_local_xyz.astype(np.float64)
+        )
+        w_in_outer = evaluate_inner_face_weight(out_xyz, anatomy)
+        out_rgb = _eval_frontal_sh3_rgb(
+            out_xyz, outer_bundle.outer_dc, outer_bundle.outer_sh_rest_cm
+        )
+        out_luma = 0.299 * out_rgb[:, 0] + 0.587 * out_rgb[:, 1] + 0.114 * out_rgb[:, 2]
+
+        # Smoothly snap perimeter exterior-skin normal offset flush onto P0 outer_shell manifold
+        clean_out_surf = (
+            (w_in_outer > 0.01)
+            & (w_in_outer < 0.96)
+            & (outer_bundle.outer_opacity >= 0.04)
+            & (out_xyz[:, 2] > float(anatomy.eye_mid[2]) - 0.018)
+            & (out_luma > 0.38)
+            & (out_luma < 0.93)
+        )
+        perim_snap = (
+            is_ext_skin
+            & (op_out >= MIN_EXPORT_INNER_OPACITY)
+            & (w_in > 0.0)
+            & (w_in < PERIMETER_MANIFOLD_WEIGHT_MAX)
+        )
+        if int(np.sum(clean_out_surf)) >= 64 and np.any(perim_snap):
+            surf_pts = out_xyz[clean_out_surf]
+            surf_tree = cKDTree(surf_pts)
+            _, nn_k = surf_tree.query(w_xyz[perim_snap], k=min(8, len(surf_pts)))
+            nn_pts = surf_pts[nn_k]
+            if nn_pts.ndim == 2:
+                nn_pts = nn_pts[:, None, :]
+            normals_p = f_mats[binding[perim_snap], :, 1]
+            dn_samples = np.einsum("nkj,nj->nk", nn_pts - w_xyz[perim_snap, None, :], normals_p)
+            dn_med = np.clip(np.median(dn_samples, axis=1), -0.0075, 0.0035)
+            snap_blend = np.power(
+                np.clip(
+                    (PERIMETER_MANIFOLD_WEIGHT_MAX - w_in[perim_snap])
+                    / PERIMETER_MANIFOLD_WEIGHT_MAX,
+                    0.0,
+                    1.0,
+                ),
+                1.10,
+            )
+            metric_xyz[perim_snap, 1] += snap_blend * dn_med
+            w_xyz[perim_snap] = f_centers[binding[perim_snap]] + np.einsum(
+                "nij,nj->ni", f_mats[binding[perim_snap]], metric_xyz[perim_snap]
+            )
+
+        # Harmonize exterior-skin RGB radiance across the inner-outer overlap ring
+        in_rgb = _eval_frontal_sh3_rgb(w_xyz, dc_out, sh_out)
+        in_luma = 0.299 * in_rgb[:, 0] + 0.587 * in_rgb[:, 1] + 0.114 * in_rgb[:, 2]
+        in_seam = (
+            is_ext_skin
+            & (w_in > 0.20)
+            & (w_in < 0.85)
+            & (op_out > 0.08)
+            & (w_xyz[:, 2] > float(anatomy.eye_mid[2]) - 0.012)
+            & (in_luma > 0.42)
+            & (in_luma < 0.80)
+        )
+        out_seam = (
+            clean_out_surf
+            & (w_in_outer > 0.20)
+            & (w_in_outer < 0.85)
+            & (out_xyz[:, 2] > float(anatomy.eye_mid[2]) - 0.012)
+            & (out_luma > 0.42)
+            & (out_luma < 0.80)
+        )
+        if int(np.sum(in_seam)) >= 64 and int(np.sum(out_seam)) >= 64:
+            mean_in = np.average(in_rgb[in_seam], axis=0, weights=op_out[in_seam])
+            mean_out = np.average(
+                out_rgb[out_seam], axis=0, weights=outer_bundle.outer_opacity[out_seam]
+            )
+            luma_in_m = float(0.299 * mean_in[0] + 0.587 * mean_in[1] + 0.114 * mean_in[2])
+            luma_out_m = float(0.299 * mean_out[0] + 0.587 * mean_out[1] + 0.114 * mean_out[2])
+            g_luma = float(np.clip(luma_out_m / max(luma_in_m, 0.08), 0.90, 1.15))
+            raw_gains = np.clip(
+                mean_out / np.maximum(mean_in, 0.08),
+                g_luma * 0.97,
+                g_luma * 1.03,
+            )
+            # Full gain on exterior skin & eyelids; 45% on outer vermilion lips; 0% on eyes/teeth
+            harm_w = np.zeros(len(binding), dtype=np.float64)
+            harm_w[is_ext_skin | topo.eyelid_faces[binding]] = 1.0
+            harm_w[topo.lips_tight_faces[binding]] = 0.45
+            eff_gains = (1.0 + harm_w[:, None] * (raw_gains[None, :] - 1.0)).astype(np.float32)
+
+            base_dc_rgb = (0.5 + SH0_C0 * dc_out) * eff_gains
+            dc_out = ((base_dc_rgb - 0.5) / SH0_C0).astype(np.float32)
+            sh_3_15 = sh_out.reshape(-1, 3, 15) * eff_gains[:, :, None]
+            sh_out = sh_3_15.reshape(-1, 45).astype(np.float32)
+
+    local_xyz_out = (metric_xyz / sf_inner[:, None].astype(np.float64)).astype(np.float32)
+    keep = op_out >= MIN_EXPORT_INNER_OPACITY
+    return (
+        local_xyz_out[keep],
+        local_rot_wxyz[keep],
+        local_scale_out[keep],
+        op_out[keep].astype(np.float32),
+        dc_out[keep],
+        sh_out[keep],
+        binding[keep],
+    )
 
 
 def export_web_bundle(
@@ -276,7 +667,7 @@ def export_web_bundle(
     iteration: int = int(TrainingConst.ITERATIONS),
     export_all_takes: bool = False,
 ) -> WebExportSummary:
-    """Export ``flame_model.bin``, end-to-end trained ``gv_avatar.bin``, and ``drive_*.bin``."""
+    """Export ``flame_model.bin``, harmonized ``gv_avatar.bin``, and ``drive_*.bin``."""
     require_flame_assets(paths.flame_assets_dir)
     manifest_path = paths.merged_dir / "merge_manifest.json"
     if not manifest_path.is_file():
@@ -368,74 +759,61 @@ def export_web_bundle(
             NDArray[np.float32], fp["translation"][0].detach().cpu().numpy().astype(np.float32)
         )
 
-        # 1. Extract end-to-end trained inner FLAME Gaussians (zero post-hoc hole-punching!)
-        local_xyz = cast(NDArray[np.float32], model._xyz.detach().cpu().numpy().astype(np.float32))
-        rot = cast(NDArray[np.float32], model._rotation.detach().cpu().numpy().astype(np.float32))
-        rot = (rot / np.maximum(np.linalg.norm(rot, axis=1, keepdims=True), 1e-12)).astype(
-            np.float32
+        raw_xyz = cast(NDArray[np.float32], model._xyz.detach().cpu().numpy().astype(np.float32))
+        raw_rot = cast(
+            NDArray[np.float32], model._rotation.detach().cpu().numpy().astype(np.float32)
         )
-        local_scale = np.exp(
+        raw_rot = (
+            raw_rot / np.maximum(np.linalg.norm(raw_rot, axis=1, keepdims=True), 1e-12)
+        ).astype(np.float32)
+        raw_scale = np.exp(
             cast(NDArray[np.float32], model._scaling.detach().cpu().numpy().astype(np.float32))
         ).astype(np.float32)
-        raw_op = cast(NDArray[np.float32], model._opacity.detach().cpu().numpy().astype(np.float32))
-        opacity = (
-            (1.0 / (1.0 + np.exp(-np.clip(raw_op, -20.0, 20.0)))).reshape(-1).astype(np.float32)
+        raw_op_logit = cast(
+            NDArray[np.float32], model._opacity.detach().cpu().numpy().astype(np.float32)
         )
-        dc = cast(
+        raw_opacity = (
+            (1.0 / (1.0 + np.exp(-np.clip(raw_op_logit, -20.0, 20.0))))
+            .reshape(-1)
+            .astype(np.float32)
+        )
+        raw_dc = cast(
             NDArray[np.float32],
             model._features_dc.detach().cpu().numpy().reshape(n_raw_inner, 3).astype(np.float32),
         )
         rest = cast(
             NDArray[np.float32], model._features_rest.detach().cpu().numpy().astype(np.float32)
         )
-        sh_rest_cm = cast(
+        raw_sh_cm = cast(
             NDArray[np.float32],
             rest.transpose(0, 2, 1).reshape(n_raw_inner, 45).astype(np.float32),
         )
-        binding = cast(NDArray[np.int32], model.binding.detach().cpu().numpy().astype(np.int32))
+        raw_binding = cast(NDArray[np.int32], model.binding.detach().cpu().numpy().astype(np.int32))
 
-        _, _, base_face_scales = compute_triangle_frames(
-            v_shaped_fixed.astype(np.float64) + t_orbit0.astype(np.float64)[None, :],
-            base_faces,
+        (
+            local_xyz,
+            rot,
+            local_scale,
+            opacity,
+            dc,
+            sh_rest_cm,
+            binding,
+        ) = harmonize_trained_inner_with_outer_shell(
+            local_xyz=raw_xyz,
+            local_rot_wxyz=raw_rot,
+            local_scale=raw_scale,
+            opacity=raw_opacity,
+            dc=raw_dc,
+            sh_rest_cm=raw_sh_cm,
+            binding=raw_binding,
+            v_shaped_fixed=v_shaped_fixed,
+            base_faces=base_faces,
+            j_regressor=j_regressor,
+            lbs_weights=lbs_weights,
+            canonical_translation=t_orbit0,
+            outer_bundle=outer_bundle,
         )
-        sf_inner = np.maximum(base_face_scales[binding], 1e-5).astype(np.float32)
-        is_eye_b = (
-            outer_bundle.eye_region_face_mask[binding]
-            if outer_bundle is not None and len(outer_bundle.eye_region_face_mask) > 0
-            else np.zeros(len(binding), dtype=np.bool_)
-        )
-        max_sc_m = np.where(
-            is_eye_b, MAX_EXPORT_EYE_WORLD_SCALE_M, MAX_EXPORT_WORLD_SCALE_M
-        ).astype(np.float32)
-        local_scale = np.minimum(local_scale, max_sc_m[:, None] / sf_inner[:, None]).astype(
-            np.float32
-        )
 
-        metric_xyz = local_xyz * sf_inner[:, None]
-        max_out_n = np.where(
-            is_eye_b, MAX_EXPORT_EYE_OUTWARD_NORMAL_M, MAX_EXPORT_SKIN_OUTWARD_NORMAL_M
-        ).astype(np.float32)
-        min_in_n = np.where(is_eye_b, -0.0038, MAX_EXPORT_INWARD_NORMAL_M).astype(np.float32)
-        metric_xyz[:, 1] = np.clip(metric_xyz[:, 1], min_in_n, max_out_n)
-        tang_norm = np.hypot(metric_xyz[:, 0], metric_xyz[:, 2])
-        max_tang = np.where(is_eye_b, 0.0042, MAX_EXPORT_TANGENTIAL_M).astype(np.float32)
-        over_t = tang_norm > max_tang
-        if np.any(over_t):
-            t_shrink = max_tang[over_t] / np.maximum(tang_norm[over_t], 1e-7)
-            metric_xyz[over_t, 0] *= t_shrink
-            metric_xyz[over_t, 2] *= t_shrink
-        local_xyz = (metric_xyz / sf_inner[:, None]).astype(np.float32)
-
-        keep_inner = opacity >= MIN_EXPORT_INNER_OPACITY
-        local_xyz = local_xyz[keep_inner]
-        rot = rot[keep_inner]
-        local_scale = local_scale[keep_inner]
-        opacity = opacity[keep_inner]
-        dc = dc[keep_inner]
-        sh_rest_cm = sh_rest_cm[keep_inner]
-        binding = binding[keep_inner]
-
-        # 2. Concatenate co-rasterized P0 360 outer shell directly (exact training parity!)
         outer_count = 0
         if outer_bundle is not None:
             (
@@ -500,7 +878,6 @@ def export_web_bundle(
             )
         )
 
-        # 3. Export straight-ahead neutral & neck-pivot-stabilized dynamic DRV1 tracks
         expr_all = cast(NDArray[np.float32], fp["expr"].detach().cpu().numpy().astype(np.float32))
         rot_all = cast(
             NDArray[np.float32], fp["rotation"].detach().cpu().numpy().astype(np.float32)
@@ -523,6 +900,7 @@ def export_web_bundle(
         ).astype(np.float32)
 
         drive_paths: dict[str, Path] = {}
+        frontal_eyes = derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=1)
         neutral_row = derive_calm_frontal_neutral_row(all_118, t_orbit0, start_dynamic_ts=1)
         neutral_path = paths.web_out_dir / "drive_neutral.bin"
         neutral_path.write_bytes(pack_drive_track_bytes(neutral_row))
@@ -541,7 +919,11 @@ def export_web_bundle(
             )
             raw_slice = all_118[take_range.start_timestep : take_range.end_timestep + 1]
             stabilized_slice = (
-                stabilize_dynamic_drive_track(raw_slice, t_orbit0)
+                stabilize_dynamic_drive_track(
+                    raw_slice,
+                    t_orbit0,
+                    frontal_eyes_pose=frontal_eyes,
+                )
                 if outer_bundle is not None
                 else raw_slice
             )

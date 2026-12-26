@@ -8,9 +8,13 @@ import numpy as np
 
 from p1_training.enums import FlameTopologyConst, OuterShellConst, WebBinaryMagic
 from p1_training.export_web import (
+    MAX_EXPORT_WORLD_SCALE_M,
     MAX_EYES_POSE_RAD,
     MAX_NECK_NOD_RAD,
+    NEUTRAL_CALM_EXPR_BLEND,
     derive_calm_frontal_neutral_row,
+    derive_subject_frontal_eyes_pose,
+    harmonize_trained_inner_with_outer_shell,
     pack_drive_track_bytes,
     pack_flame_model_bytes,
     pack_gv_avatar_bytes,
@@ -132,11 +136,59 @@ def test_resample_and_calm_frontal_neutral_derivation() -> None:
     all_118 = np.zeros((25, stride), dtype=np.float32)
     all_118[1:, 0] = 0.6  # subtle alert baseline expr[0]
     all_118[1:, 106] = np.linspace(0.0, 0.20, 24, dtype=np.float32)
+    all_118[1:, 109] = 0.06  # subject camera-facing pitch L
+    all_118[1:, 112] = 0.06  # subject camera-facing pitch R
     all_118[0, 109] = 0.15  # off-gaze orbit timestep 0
     t0 = np.array([0.001, 0.014, 0.038], dtype=np.float32)
+    frontal_gaze = derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=1)
+    np.testing.assert_allclose(frontal_gaze, [0.06, 0.0, 0.0, 0.06, 0.0, 0.0], atol=1e-6)
     neutral = derive_calm_frontal_neutral_row(all_118, t0, start_dynamic_ts=1)
     assert neutral.shape == (1, stride)
-    # Jaw, neck, rotation, and eyes_pose at neutral rest must be strictly 0.0 (straight-ahead!)
-    np.testing.assert_allclose(neutral[0, 100:115], 0.0, atol=1e-7)
+    np.testing.assert_allclose(neutral[0, 100:109], 0.0, atol=1e-7)
+    np.testing.assert_allclose(neutral[0, 109:115], frontal_gaze, atol=1e-6)
     np.testing.assert_allclose(neutral[0, 115:118], t0, atol=1e-7)
-    assert np.isclose(float(neutral[0, 0]), 0.35 * 0.6, atol=1e-5)
+    assert np.isclose(float(neutral[0, 0]), NEUTRAL_CALM_EXPR_BLEND * 0.6, atol=1e-5)
+
+
+def test_harmonize_trained_inner_preserves_central_skin_watertightness() -> None:
+    """Central-face skin splats remain watertight without destructive hole-punching."""
+    v_shaped = np.array(
+        [
+            [0.0, 0.0, 0.08],
+            [0.01, 0.0, 0.08],
+            [0.0, 0.01, 0.08],
+        ],
+        dtype=np.float32,
+    )
+    faces = np.array([[0, 1, 2]], dtype=np.int32)
+    j_reg = np.zeros((5, 3), dtype=np.float32)
+    j_reg[:, 0] = 1.0
+    lbs = np.zeros((3, 5), dtype=np.float32)
+    lbs[:, 1] = 1.0
+
+    local_xyz = np.array([[0.0, 0.0, 0.0], [0.0, -0.25, 0.0]], dtype=np.float32)
+    local_rot = np.array([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    local_scale = np.array([[0.30, 0.30, 0.30], [2.00, 0.25, 0.25]], dtype=np.float32)
+    opacity = np.array([0.95, 0.99], dtype=np.float32)
+    dc = np.array([[0.8, 0.5, 0.3], [0.4, 0.3, 0.2]], dtype=np.float32)
+    sh_rest = np.zeros((2, 45), dtype=np.float32)
+    binding = np.array([0, 0], dtype=np.int32)
+
+    out_xyz, _, out_sc, out_op, _, _, _ = harmonize_trained_inner_with_outer_shell(
+        local_xyz=local_xyz,
+        local_rot_wxyz=local_rot,
+        local_scale=local_scale,
+        opacity=opacity,
+        dc=dc,
+        sh_rest_cm=sh_rest,
+        binding=binding,
+        v_shaped_fixed=v_shaped,
+        base_faces=faces,
+        j_regressor=j_reg,
+        lbs_weights=lbs,
+        canonical_translation=np.zeros(3, dtype=np.float32),
+        outer_bundle=None,
+    )
+    assert len(out_xyz) == 2
+    assert float(out_op[0]) > 0.90
+    assert float(np.max(out_sc) * 0.01) <= MAX_EXPORT_WORLD_SCALE_M + 1e-6
