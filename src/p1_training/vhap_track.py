@@ -163,11 +163,22 @@ def detect_2d_pupil_landmarks(
     return np.array([[ru, rv, rc], [lu, lv, lc]], dtype=np.float32)
 
 
+def _resolve_star_landmark_npz(sequence_dir: Path) -> Path | None:
+    """Locate ``landmark2d/STAR.npz`` (monocular VHAP) or ``landmark2d/STAR/0.npz``."""
+    for cand in (
+        sequence_dir / "landmark2d" / "STAR.npz",
+        sequence_dir / "landmark2d" / "STAR" / "0.npz",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
 def augment_star_landmarks_with_pupils(sequence_dir: Path) -> int:
-    """Augment ``landmark2d/STAR/0.npz`` in ``sequence_dir`` from 68 to 70 landmarks."""
-    star_npz = sequence_dir / "landmark2d" / "STAR" / "0.npz"
+    """Augment STAR landmark archive in ``sequence_dir`` from 68 to 70 landmarks."""
+    star_npz = _resolve_star_landmark_npz(sequence_dir)
     images_dir = sequence_dir / "images"
-    if not star_npz.is_file() or not images_dir.is_dir():
+    if star_npz is None or not images_dir.is_dir():
         return 0
 
     with np.load(star_npz) as data:
@@ -181,12 +192,21 @@ def augment_star_landmarks_with_pupils(sequence_dir: Path) -> int:
     if len(img_files) != n_frames or n_frames == 0:
         return 0
 
+    is_normalized = bool(float(np.max(lmk_all[:, :68, :2])) <= 2.0)
     out70 = np.zeros((n_frames, 70, 3), dtype=np.float32)
     out70[:, :68, :] = lmk_all[:, :68, :]
     valid_count = 0
     for idx, img_path in enumerate(img_files):
         rgb = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
-        pupils = detect_2d_pupil_landmarks(rgb, out70[idx, :68, :])
+        img_h, img_w = rgb.shape[:2]
+        lmk68_px = out70[idx, :68, :].copy()
+        if is_normalized:
+            lmk68_px[:, 0] = np.where(lmk68_px[:, 0] >= 0.0, lmk68_px[:, 0] * float(img_w), -1.0)
+            lmk68_px[:, 1] = np.where(lmk68_px[:, 1] >= 0.0, lmk68_px[:, 1] * float(img_h), -1.0)
+        pupils = detect_2d_pupil_landmarks(rgb, lmk68_px)
+        if is_normalized and np.all(pupils[:, :2] >= 0.0):
+            pupils[:, 0] /= float(img_w)
+            pupils[:, 1] /= float(img_h)
         out70[idx, 68:70, :] = pupils
         if float(pupils[:, 2].mean()) > 0.25:
             valid_count += 1
@@ -218,7 +238,7 @@ def verify_tracked_sequence_articulation(
 ) -> SequenceArticulationReport:
     """Validate 3D FLAME speech lip articulation & pupil gaze coverage against 2D landmarks."""
     npz_path = _select_latest_tracked_npz(out_run_dir)
-    star_npz = paths.vhap_data_dir / take_name / "landmark2d" / "STAR" / "0.npz"
+    star_npz = _resolve_star_landmark_npz(paths.vhap_data_dir / take_name)
 
     with np.load(npz_path) as tracked:
         jaw_arr = np.asarray(tracked["jaw_pose"], dtype=np.float32)
@@ -233,13 +253,13 @@ def verify_tracked_sequence_articulation(
     n_frames = int(len(jaw_arr))
     lmk_open_norm = np.zeros(n_frames, dtype=np.float64)
     pupil_valid_ratio = 0.0
-    if star_npz.is_file():
+    if star_npz is not None and star_npz.is_file():
         with np.load(star_npz) as lmk_data:
             lmk_all = np.asarray(lmk_data["face_landmark_2d"], dtype=np.float64)
         n_cmp = min(n_frames, len(lmk_all))
         eye_span = np.maximum(
             np.linalg.norm(lmk_all[:n_cmp, 45, :2] - lmk_all[:n_cmp, 36, :2], axis=1),
-            12.0,
+            1e-4,
         )
         up_in = lmk_all[:n_cmp, [61, 62, 63], 1].mean(axis=1)
         lo_in = lmk_all[:n_cmp, [67, 66, 65], 1].mean(axis=1)
@@ -488,19 +508,17 @@ def run_save_only_tracker_cli() -> None:
 
         def _getitem_with_per_point_pupil_conf(idx_i: int) -> Any:
             item = orig_getitem(idx_i)
-            if "lmk2d" in item and cfg.use_landmark if hasattr(cfg, "use_landmark") else True:
+            if "lmk2d" in item and int(item["lmk2d"].shape[0]) >= 70:
                 t_idx = int(tracker.dataset.items[idx_i]["timestep_index"])
                 lmk_path = tracker.dataset.get_property_path("landmark2d/STAR", idx_i)
                 with np.load(lmk_path) as lmk_npz:
                     raw_lmk = np.asarray(lmk_npz["face_landmark_2d"][t_idx], dtype=np.float32)
                 if raw_lmk.shape[0] >= 70 and np.all(raw_lmk[:68, :2] >= 0.0):
-                    conf_col = np.ones((70, 1), dtype=np.float32)
-                    conf_col[68:70, 0] = np.clip(raw_lmk[68:70, 2], 0.0, 1.0)
-                    scale_f = float(cfg.data.scale_factor)
-                    pts_scaled = raw_lmk[:70, :2] * scale_f
-                    item["lmk2d"] = torch.from_numpy(
-                        np.concatenate([pts_scaled, conf_col], axis=1)
-                    ).float()
+                    p_conf = np.clip(raw_lmk[68:70, 2], 0.0, 1.0)
+                    if isinstance(item["lmk2d"], torch.Tensor):
+                        item["lmk2d"][68:70, 2] = torch.from_numpy(p_conf).to(item["lmk2d"])
+                    else:
+                        item["lmk2d"][68:70, 2] = p_conf
             return item
 
         tracker.dataset.getitem_single_image = _getitem_with_per_point_pupil_conf

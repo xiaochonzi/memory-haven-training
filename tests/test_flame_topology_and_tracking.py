@@ -15,6 +15,7 @@ from p1_training.flame_topology import (
 )
 from p1_training.paths import build_pipeline_paths
 from p1_training.vhap_track import (
+    augment_star_landmarks_with_pupils,
     detect_2d_pupil_landmarks,
     verify_tracked_sequence_articulation,
 )
@@ -138,3 +139,37 @@ def test_verify_tracked_sequence_articulation_catches_frozen_jaw(tmp_path: Path)
     )
     with pytest.raises(RuntimeError, match="Kinematic tracking quality gate failed"):
         verify_tracked_sequence_articulation(take_name, paths, run_dir)
+
+
+def test_augment_star_landmarks_with_pupils_supports_normalized_star_npz(tmp_path: Path) -> None:
+    """Monocular VHAP landmark2d/STAR.npz in [0, 1] coordinates must augment cleanly to 70 pts."""
+    from PIL import Image
+
+    seq_dir = tmp_path / "take_norm"
+    (seq_dir / "images").mkdir(parents=True)
+    (seq_dir / "landmark2d").mkdir(parents=True)
+
+    width, height = 160, 120
+    rgb = np.full((height, width, 3), 220, dtype=np.uint8)
+    yy, xx = np.ogrid[:height, :width]
+    rgb[(xx - 54) ** 2 + (yy - 50) ** 2 <= 4**2] = 20
+    rgb[(xx - 110) ** 2 + (yy - 50) ** 2 <= 4**2] = 20
+    Image.fromarray(rgb, mode="RGB").save(seq_dir / "images" / "000000.jpg", quality=98)
+
+    lmk68 = np.full((1, 68, 3), 0.5, dtype=np.float32)
+    lmk68[:, :, 2] = 1.0
+    lmk68[0, 36:42, :2] = np.array(
+        [[35, 50], [44, 44], [56, 44], [65, 50], [56, 56], [44, 56]], dtype=np.float32
+    ) / np.array([width, height], dtype=np.float32)
+    lmk68[0, 42:48, :2] = np.array(
+        [[95, 50], [104, 44], [116, 44], [125, 50], [116, 56], [104, 56]], dtype=np.float32
+    ) / np.array([width, height], dtype=np.float32)
+    np.savez(seq_dir / "landmark2d" / "STAR.npz", face_landmark_2d=lmk68)
+
+    n_valid = augment_star_landmarks_with_pupils(seq_dir)
+    assert n_valid == 1
+    with np.load(seq_dir / "landmark2d" / "STAR.npz") as out_npz:
+        aug = out_npz["face_landmark_2d"]
+    assert aug.shape == (1, 70, 3)
+    assert float(aug[0, 68, 2]) > 0.90
+    assert abs(float(aug[0, 68, 0]) * width - 54.0) < 1.5
