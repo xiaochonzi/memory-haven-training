@@ -1023,7 +1023,9 @@ def build_outer_shell_bundle(
     seed_rest_list: list[NDArray[np.float32]] = [in_sh_rest_p0]
     seed_bind_list: list[NDArray[np.int32]] = [in_bind_p0]
 
-    front_teeth_fids = np.where(is_teeth_face & active_face_mask & (f_orients[:, 2, 1] > -0.25))[
+    # Select ONLY forward-facing labial enamel triangles (normal_z > 0.55), excluding edge-on
+    # interdental side-wall triangles that would otherwise appear as thin vertical needles!
+    front_teeth_fids = np.where(is_teeth_face & active_face_mask & (f_orients[:, 2, 1] > 0.55))[
         0
     ].astype(np.int32)
     if len(front_teeth_fids) > 0:
@@ -1031,21 +1033,34 @@ def build_outer_shell_bundle(
         sf_t = np.maximum(f_scales[front_teeth_fids], 1e-5).astype(np.float32)
         tc = f_centers[front_teeth_fids]
         is_lower_tooth = jaw_face_w[front_teeth_fids] >= 0.5
-        lat_shade = np.clip(1.0 - 0.42 * (np.abs(tc[:, 0] - anatomy.eye_mid[0]) / 0.020), 0.45, 1.0)
+        lat_shade = np.clip(1.0 - 0.44 * (np.abs(tc[:, 0] - anatomy.eye_mid[0]) / 0.019), 0.42, 1.0)
         z_max_t = float(np.max(tc[:, 2]))
-        depth_shade = np.clip(1.0 - 0.38 * ((z_max_t - tc[:, 2]) / 0.014), 0.48, 1.0)
-        jaw_shade = np.where(is_lower_tooth, 0.46, 1.0)
+        depth_shade = np.clip(1.0 - 0.40 * ((z_max_t - tc[:, 2]) / 0.013), 0.45, 1.0)
+        jaw_shade = np.where(is_lower_tooth, 0.34, 1.0)
         ao = (lat_shade * depth_shade * jaw_shade).astype(np.float32)[:, None]
-        base_enamel = np.array([[0.60, 0.53, 0.48]], dtype=np.float32) * ao
+        base_enamel = np.array([[0.70, 0.63, 0.57]], dtype=np.float32) * ao
         teeth_dc = ((base_enamel - 0.5) / np.float32(SH0_C0)).astype(np.float32)
+        # Shift upper teeth +3.2mm upward in world Y so incisal edge tucks anatomically behind
+        # the upper lip at rest and reveals ~2mm warm enamel during speech
+        up_lift_world = np.where(is_lower_tooth, 0.0010, 0.0032)
+        lift_vec = np.column_stack([np.zeros(n_t), up_lift_world, np.zeros(n_t)])
+        lift_local = (
+            np.einsum("nji,nj->ni", f_orients[front_teeth_fids], lift_vec) / sf_t[:, None]
+        ).astype(np.float32)
+        thin_enamel_sc = np.column_stack(
+            [
+                TEETH_SEED_WORLD_SCALE_M / sf_t,
+                0.00035 / sf_t,
+                TEETH_SEED_WORLD_SCALE_M / sf_t,
+            ]
+        ).astype(np.float32)
         for ox, oz in TEETH_SEED_BARY_OFFSETS:
-            t_xyz = np.broadcast_to(np.array([ox, 0.0, oz], dtype=np.float32), (n_t, 3)).copy()
+            base_bary = np.broadcast_to(np.array([ox, 0.0, oz], dtype=np.float32), (n_t, 3))
+            t_xyz = (base_bary + lift_local).astype(np.float32)
             t_rot = np.broadcast_to(
                 np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_t, 4)
             ).copy()
-            t_sc = np.repeat((TEETH_SEED_WORLD_SCALE_M / sf_t)[:, None], 3, axis=1).astype(
-                np.float32
-            )
+            t_sc = thin_enamel_sc.copy()
             t_op = np.full(n_t, TEETH_SEED_OPACITY, dtype=np.float32)
             t_rest = np.zeros((n_t, 45), dtype=np.float32)
             seed_xyz_list.append(t_xyz)
