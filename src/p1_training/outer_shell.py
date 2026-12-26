@@ -846,7 +846,18 @@ def build_outer_shell_bundle(
     w_tang = 1.0 - smooth_step_cos((toff_m_all - tang_limit) / 0.0025)
 
     p0_w_in = np.clip(evaluate_inner_face_weight(pos_f64, anatomy) * w_depth * w_tang, 0.0, 1.0)
-    p0_w_out = 1.0 - p0_w_in
+    # Discard internal Brush subsurface filler splats trapped deep inside the closed oral cavity
+    # (z in [nose_tip_z - 38mm, nose_tip_z - 20mm] behind the lips) so they never freeze in
+    # outer_shell (bind=10148) and appear as floating threads when the mouth opens!
+    is_oral_subsurface_filler = (
+        (np.abs(pos_f64[:, 0] - anatomy.eye_mid[0]) < 0.024)
+        & (pos_f64[:, 1] > y_stom_all - 0.014)
+        & (pos_f64[:, 1] < y_stom_all + 0.014)
+        & (pos_f64[:, 2] > anatomy.nose_tip_z - 0.042)
+        & (noff_m_all < -0.0042)
+    )
+    p0_w_in = np.where(is_oral_subsurface_filler, 0.0, p0_w_in)
+    p0_w_out = np.where(is_oral_subsurface_filler, 0.0, 1.0 - p0_w_in)
     raw_alpha = np.clip(cloud.opacities.astype(np.float64), 0.0, 0.999999)
 
     eff_alpha_out = np.where(
