@@ -219,11 +219,13 @@ def draw_pts(img, pts, mode="pts", shift=4, color=(0, 255, 0), radius=1, thickne
 
 
 class LandmarkDetectorSTAR:
-    # Run v4 speed-up: reuse the previous frame's STAR landmarks as the face crop (video is
-    # temporally coherent) and only fall back to dlib HOG detection on a downscaled frame.
-    REUSE_MAX_SCALE_CHANGE = 0.25
-    REUSE_MAX_CENTER_SHIFT = 0.35
-    DETECT_MAX_SIDE = 960
+    # Speed up dlib HOG by first probing a tight ROI around the previous face rect (downscaled to
+    # ROI_MAX_SIDE) and falling back to a downscaled full frame. Unlike pure landmark-crop reuse,
+    # keeping dlib in the loop preserves frontal-face gating so 90-deg head turns return -1 instead
+    # of hallucinated STAR landmarks.
+    ROI_HALF_SCALE = 1.4
+    ROI_MAX_SIDE = 280
+    DETECT_MAX_SIDE = 720
 
     def __init__(
         self,
@@ -233,8 +235,8 @@ class LandmarkDetectorSTAR:
 
         self.detector = dlib.get_frontal_face_detector()
         self.shape_predictor = dlib.shape_predictor(predictor_path)
-        self._prev_box = None  # (scale, center_w, center_h) from previous STAR landmarks
-        self.stats = {"reused": 0, "detected": 0, "missed": 0}
+        self._prev_rect = None
+        self.stats = {"roi_hits": 0, "full_hits": 0, "missed": 0}
 
         # facial landmark detector
         args = argparse.Namespace()
@@ -252,64 +254,59 @@ class LandmarkDetectorSTAR:
         scale = min(x2 - x1, y2 - y1) / 200 * 1.05
         return scale, (x2 + x1) / 2, (y2 + y1) / 2
 
-    def _detect_box_dlib(self, img):
-        """dlib HOG on a downscaled frame, 68-point shape on full resolution."""
+    def _detect_rect_dlib(self, img):
+        """Run dlib HOG in a downscaled ROI around _prev_rect, falling back to downscaled full frame."""
         h, w = img.shape[:2]
+        if self._prev_rect is not None:
+            cx = 0.5 * (self._prev_rect.left() + self._prev_rect.right())
+            cy = 0.5 * (self._prev_rect.top() + self._prev_rect.bottom())
+            side = max(self._prev_rect.width(), self._prev_rect.height()) * self.ROI_HALF_SCALE
+            x0, y0 = max(0, int(cx - side)), max(0, int(cy - side))
+            x1, y1 = min(w, int(cx + side)), min(h, int(cy + side))
+            crop = img[y0:y1, x0:x1]
+            ch, cw = crop.shape[:2]
+            if ch > 40 and cw > 40:
+                ds = min(1.0, self.ROI_MAX_SIDE / float(max(ch, cw)))
+                small = cv2.resize(crop, (int(cw * ds), int(ch * ds))) if ds < 1.0 else crop
+                dets = self.detector(small, 1)
+                if len(dets) > 0:
+                    d = dets[0]
+                    self.stats["roi_hits"] += 1
+                    return dlib.rectangle(
+                        x0 + int(d.left() / ds),
+                        y0 + int(d.top() / ds),
+                        x0 + int(d.right() / ds),
+                        y0 + int(d.bottom() / ds),
+                    )
         ds = min(1.0, self.DETECT_MAX_SIDE / float(max(h, w)))
         small = cv2.resize(img, (int(w * ds), int(h * ds))) if ds < 1.0 else img
         dets = self.detector(small, 1)
-        if len(dets) == 0 and ds < 1.0:
-            dets = self.detector(img, 1)
-            ds = 1.0
         if len(dets) == 0:
-            return None, None
+            return None
         d = dets[0]
-        rect = dlib.rectangle(
+        self.stats["full_hits"] += 1
+        return dlib.rectangle(
             int(d.left() / ds), int(d.top() / ds), int(d.right() / ds), int(d.bottom() / ds)
         )
-        face = self.shape_predictor(img, rect)
-        shape = np.array([(face.part(i).x, face.part(i).y) for i in range(68)], dtype=np.float64)
-        return self._box_from_points(shape), rect
-
-    def _plausible(self, box, prev):
-        if prev is None:
-            return False
-        s, cw, ch = box
-        ps, pcw, pch = prev
-        if abs(s - ps) / max(ps, 1e-6) > self.REUSE_MAX_SCALE_CHANGE:
-            return False
-        return float(np.hypot(cw - pcw, ch - pch)) < self.REUSE_MAX_CENTER_SHIFT * ps * 200
 
     def detect_single_image(self, img):
         h, w = img.shape[:2]
-        rect = None
-        lmks_px = None
-        if self._prev_box is not None:
-            cand = self.alignment.analyze(img, *self._prev_box)
-            cand_box = self._box_from_points(cand)
-            if self._plausible(cand_box, self._prev_box):
-                lmks_px = cand
-                self.stats["reused"] += 1
-        if lmks_px is None:
-            box, rect = self._detect_box_dlib(img)
-            if box is None:
-                self._prev_box = None
-                self.stats["missed"] += 1
-                return np.zeros(5) - 1, np.zeros([68, 3]) - 1
-            lmks_px = self.alignment.analyze(img, *box)
-            self.stats["detected"] += 1
-        self._prev_box = self._box_from_points(lmks_px)
+        rect = self._detect_rect_dlib(img)
+        if rect is None:
+            self._prev_rect = None
+            self.stats["missed"] += 1
+            return np.zeros(5) - 1, np.zeros([68, 3]) - 1
+        self._prev_rect = rect
+        face = self.shape_predictor(img, rect)
+        shape = np.array([(face.part(i).x, face.part(i).y) for i in range(68)], dtype=np.float64)
+        lmks_px = self.alignment.analyze(img, *self._box_from_points(shape))
 
         lmks = np.concatenate([lmks_px, np.ones([lmks_px.shape[0], 1])], axis=1).astype(np.float32)  # (x, y, 1)
         lmks[:, 0] /= w
         lmks[:, 1] /= h
-        if rect is not None:
-            bbox = np.array([rect.left(), rect.top(), rect.right(), rect.bottom(), 1.0], dtype=np.float32)
-        else:
-            bbox = np.array(
-                [lmks_px[:, 0].min(), lmks_px[:, 1].min(), lmks_px[:, 0].max(), lmks_px[:, 1].max(), 1.0],
-                dtype=np.float32,
-            )
+        bbox = np.array(
+            [rect.left(), rect.top(), rect.right(), rect.bottom(), 1.0], dtype=np.float32
+        )
         bbox[[0, 2]] /= w
         bbox[[1, 3]] /= h
         return bbox, lmks
