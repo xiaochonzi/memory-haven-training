@@ -18,7 +18,13 @@
 
 ## 1. 原理与阶段（`p1-train` 一条命令串起来）
 
-`uv run` 入口：`p1-train --stage {orbit-build,fetch-assets,track,export,merge,train,export-web,all}`
+`uv run` 入口：`p1-train --stage {orbit-build,bundle,fetch-assets,track,export,merge,train,export-web,compress-web,qa,all}`
+
+- **2026-12-27 新增实用阶段**：
+  - **`bundle`**：本地一键打包最小云端训练集 `p1_bundle.tar.gz`（含 `orbit/`、`outer/avatar_360.ply`、`face_dynamic/` 与 SHA-256 `bundle_manifest.json`），替代手工脚本；
+  - **`--stage all` 断点续跑**：每阶段完成后写 `<work-dir>/.stage_done/*.json`，Colab 断线重跑自动跳过已完成阶段（传 `--force` 强制重跑）；
+  - **`compress-web` & 默认 `GVA3` 导出**：`export-web` 默认输出紧凑 `GVA3`（`41.6 MB`，比 `GVA2` 缩小 3×，传 `--web-format gva2` 可保留全精度）；
+  - **`qa`**：自动产出接缝亮度差、覆盖度比与 P0 肤色漂移诊断图与 `qa_report.json`（`--qa-strict` 不达标返回非零）。
 
 0. **`orbit-build`**（可选，首次对新人物三环绕视频在 Mac 本地执行）：调用内嵌 `p1_training.orbit`（融合原静态 360° 重建 Stage A–E + 纯静态多视角 FLAME 贴合），由 `appearance_orbit` 生成 `dataset_207_colmap/`、`transforms_train.json`、`flame_param/00000.npz` 与 `brush_export/raw_avatar_360.ply`（默认归档于 `samples/current_subject/orbit_360/`）。
 1. **`fetch-assets`**：从 HuggingFace `3DAIGC/LAM-assets`（或 ModelScope `Damo_XR_Lab/LAM-assets`）下载 `LAM_human_model.tar`，抽出 `flame2023.pkl`（53MB）+ `FLAME_masks.pkl` 到 `assets/flame/`。

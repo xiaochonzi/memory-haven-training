@@ -71,6 +71,10 @@ class GaussianModel:
         self.binding_counter = None  # number of points bound to each face
         self.timestep = None  # the current timestep
         self.num_timesteps = 1  # required by viewers
+        # Run v4: per-point auxiliary tensors (first dim = N) kept in sync through densify/prune,
+        # e.g. appearance anchors; and an optional per-face densification cap.
+        self.point_aux = {}
+        self.face_densify_cap = None
 
     def capture(self):
         return (
@@ -373,6 +377,26 @@ class GaussianModel:
                 optimizable_tensors[group["name"]] = group["params"][0]
         return optimizable_tensors
 
+    def _aux_append(self, selected_mask, repeat=1):
+        """Append aux rows of ``selected_mask`` points (repeated ``repeat`` times)."""
+        for key, val in list(self.point_aux.items()):
+            new_rows = val[selected_mask]
+            if repeat > 1:
+                new_rows = new_rows.repeat(repeat, *([1] * (val.dim() - 1)))
+            self.point_aux[key] = torch.cat((val, new_rows), dim=0)
+
+    def _aux_prune(self, valid_points_mask):
+        """Keep aux rows of surviving points."""
+        for key, val in list(self.point_aux.items()):
+            self.point_aux[key] = val[valid_points_mask]
+
+    def densify_allowed_mask(self):
+        """Points whose bound face is still below its densification cap (all True if no cap)."""
+        n_pts = self._xyz.shape[0]
+        if self.face_densify_cap is None or self.binding is None:
+            return torch.ones(n_pts, dtype=torch.bool, device=self._xyz.device)
+        return self.binding_counter[self.binding] < self.face_densify_cap[self.binding]
+
     def prune_points(self, mask):
         if self.binding is not None:
             # make sure each face is bound to at least one point after pruning
@@ -401,6 +425,7 @@ class GaussianModel:
             # Toyota Motor Europe NV/SA and its affiliated companies retain all intellectual property and proprietary rights in and to the following code lines and related documentation. Any commercial use, reproduction, disclosure or distribution of these code lines and related documentation without an express license agreement from Toyota Motor Europe NV/SA is strictly prohibited.
             self.binding_counter.scatter_add_(0, self.binding[mask], -torch.ones_like(self.binding[mask], dtype=torch.int32, device="cuda"))
             self.binding = self.binding[valid_points_mask]
+        self._aux_prune(valid_points_mask)
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -456,6 +481,7 @@ class GaussianModel:
         selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
                                               torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
+        selected_pts_mask = torch.logical_and(selected_pts_mask, self.densify_allowed_mask())
 
         stds = self.get_scaling[selected_pts_mask].repeat(N,1)
         means =torch.zeros((stds.size(0), 3),device="cuda")
@@ -477,6 +503,7 @@ class GaussianModel:
             new_binding = self.binding[selected_pts_mask].repeat(N)
             self.binding = torch.cat((self.binding, new_binding))
             self.binding_counter.scatter_add_(0, new_binding, torch.ones_like(new_binding, dtype=torch.int32, device="cuda"))
+        self._aux_append(selected_pts_mask, repeat=N)
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation)
 
@@ -488,6 +515,7 @@ class GaussianModel:
         selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
                                               torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
+        selected_pts_mask = torch.logical_and(selected_pts_mask, self.densify_allowed_mask())
         
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
@@ -500,6 +528,7 @@ class GaussianModel:
             new_binding = self.binding[selected_pts_mask]
             self.binding = torch.cat((self.binding, new_binding))
             self.binding_counter.scatter_add_(0, new_binding, torch.ones_like(new_binding, dtype=torch.int32, device="cuda"))
+        self._aux_append(selected_pts_mask, repeat=1)
         
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation)
 

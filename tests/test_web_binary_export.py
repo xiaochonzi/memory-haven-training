@@ -22,6 +22,7 @@ from p1_training.export_web import (
     stabilize_dynamic_drive_track,
 )
 from p1_training.paths import DEFAULT_WEB_FLAME_DIR
+from p1_training.web_codec import expected_gva3_size
 
 
 def test_pack_binary_formats_round_trip() -> None:
@@ -72,14 +73,17 @@ def test_live_web_flame_binaries_match_exporter_layout() -> None:
 
     gv_bytes = gv_path.read_bytes()
     magic = gv_bytes[:4]
-    assert magic in (b"GVA1", b"GVA2")
+    assert magic in (b"GVA1", b"GVA2", b"GVA3")
     n_splats, nf, _ = struct.unpack("<3I", gv_bytes[4:16])
     assert nf in (
         int(FlameTopologyConst.NUM_FACES),
         int(OuterShellConst.EXTENDED_NUM_FACES),
     )
-    per_splat_floats = 60 if magic == b"GVA2" else 24
-    assert len(gv_bytes) == 16 + n_splats * per_splat_floats * 4
+    if magic == b"GVA3":
+        assert len(gv_bytes) == expected_gva3_size(n_splats)
+    else:
+        per_splat_floats = 60 if magic == b"GVA2" else 24
+        assert len(gv_bytes) == 16 + n_splats * per_splat_floats * 4
 
     fm_bytes = fm_path.read_bytes()
     assert fm_bytes[:4] == b"FLM1"

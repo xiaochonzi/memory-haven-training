@@ -54,12 +54,16 @@ OPENGL_TO_OPENCV_CAM: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
 SKIN_GAIN_MIN: float = 0.90
 SKIN_GAIN_MAX: float = 1.10
-ORBIT_IRIS_HALF_WIDTH_M: float = 0.0135
-ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0062
-DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0155
-DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0092
-EYE_CUTOUT_HALF_WIDTH_M: float = 0.0140
-EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0080
+# Run v4: orbit views only soften the (side-glancing) iris itself, so eyelids/under-eye skin keep
+# sharp 360-orbit supervision; video eye focus / off-gaze cutouts shrink to the eye opening.
+ORBIT_IRIS_HALF_WIDTH_M: float = 0.0070
+ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0045
+DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0110
+DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0065
+EYE_CUTOUT_HALF_WIDTH_M: float = 0.0090
+EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0055
+IRIS_DETECT_HALF_WIDTH_M: float = 0.0140
+IRIS_DETECT_HALF_HEIGHT_M: float = 0.0080
 MAX_FRONTAL_EYE_POSE_RAD: float = 0.24
 MAX_IRIS_GAZE_DRIFT_RATIO: float = 0.17
 
@@ -1020,8 +1024,8 @@ def merge_orbit_and_dynamic_takes(
             ratios_lr: list[float] = []
             for k in range(2):
                 if ez[k] > 0.15:
-                    ru = fx_f * EYE_CUTOUT_HALF_WIDTH_M / float(ez[k])
-                    rv = fx_f * EYE_CUTOUT_HALF_HEIGHT_M / float(ez[k])
+                    ru = fx_f * IRIS_DETECT_HALF_WIDTH_M / float(ez[k])
+                    rv = fx_f * IRIS_DETECT_HALF_HEIGHT_M / float(ez[k])
                     r_val = _detect_iris_vertical_ratio(img_arr, float(eu[k]), float(ev[k]), ru, rv)
                     if r_val is not None:
                         ratios_lr.append(r_val)

@@ -27,6 +27,7 @@ from p1_training.enums import (
     OUTER_SHELL_ARCHIVE_NAME,
     FlameTopologyConst,
     TrainingConst,
+    WebAssetFormat,
     WebBinaryMagic,
 )
 from p1_training.flame_topology import resolve_topology_for_mesh
@@ -39,6 +40,7 @@ from p1_training.outer_shell import (
     load_outer_shell_npz,
 )
 from p1_training.schemas import MergeManifest, P1PipelinePaths, WebExportSummary
+from p1_training.web_codec import compress_gv_avatar_bytes
 
 LEGACY_WEB_TAKE_FILENAMES: dict[str, str] = {
     "take_0002": "drive_take2.bin",
@@ -315,7 +317,7 @@ def derive_calm_frontal_neutral_row(
     return neutral_row
 
 
-def _eval_frontal_sh3_rgb(
+def eval_frontal_sh3_rgb(
     world_xyz: NDArray[np.float64],
     dc: NDArray[np.float32],
     sh_rest_cm: NDArray[np.float32],
@@ -494,7 +496,7 @@ def harmonize_trained_inner_with_outer_shell(
         if np.any(non_cav):
             w_in[non_cav] = evaluate_inner_face_weight(w_xyz[non_cav], anatomy)
 
-        in_rgb_raw = _eval_frontal_sh3_rgb(w_xyz, dc_out, sh_out)
+        in_rgb_raw = eval_frontal_sh3_rgb(w_xyz, dc_out, sh_out)
         in_luma_raw = 0.299 * in_rgb_raw[:, 0] + 0.587 * in_rgb_raw[:, 1] + 0.114 * in_rgb_raw[:, 2]
 
         # Protect eyes (including lateral canthus/lashes) and eyebrows; reject lateral RVM white
@@ -560,7 +562,7 @@ def harmonize_trained_inner_with_outer_shell(
             "nij,nj->ni", m_ext[ob_bind], outer_bundle.outer_local_xyz.astype(np.float64)
         )
         w_in_outer = evaluate_inner_face_weight(out_xyz, anatomy)
-        out_rgb = _eval_frontal_sh3_rgb(
+        out_rgb = eval_frontal_sh3_rgb(
             out_xyz, outer_bundle.outer_dc, outer_bundle.outer_sh_rest_cm
         )
         out_luma = 0.299 * out_rgb[:, 0] + 0.587 * out_rgb[:, 1] + 0.114 * out_rgb[:, 2]
@@ -605,7 +607,7 @@ def harmonize_trained_inner_with_outer_shell(
             )
 
         # Harmonize exterior-skin RGB radiance across the inner-outer overlap ring
-        in_rgb = _eval_frontal_sh3_rgb(w_xyz, dc_out, sh_out)
+        in_rgb = eval_frontal_sh3_rgb(w_xyz, dc_out, sh_out)
         in_luma = 0.299 * in_rgb[:, 0] + 0.587 * in_rgb[:, 1] + 0.114 * in_rgb[:, 2]
         in_seam = (
             is_ext_skin
@@ -666,8 +668,12 @@ def export_web_bundle(
     *,
     iteration: int = int(TrainingConst.ITERATIONS),
     export_all_takes: bool = False,
+    web_format: WebAssetFormat = WebAssetFormat.GVA3,
 ) -> WebExportSummary:
-    """Export ``flame_model.bin``, harmonized ``gv_avatar.bin``, and ``drive_*.bin``."""
+    """Export ``flame_model.bin``, harmonized ``gv_avatar.bin``, and ``drive_*.bin``.
+
+    ``web_format`` selects ``GVA3`` (compact quantized, default) or full-precision ``GVA2``.
+    """
     require_flame_assets(paths.flame_assets_dir)
     manifest_path = paths.merged_dir / "merge_manifest.json"
     if not manifest_path.is_file():
@@ -865,18 +871,25 @@ def export_web_bundle(
         )
 
         gv_avatar_path = paths.web_out_dir / "gv_avatar.bin"
-        gv_avatar_path.write_bytes(
-            pack_gv_avatar_bytes(
-                local_xyz=local_xyz,
-                local_rot_wxyz=rot,
-                local_scale=local_scale,
-                opacity=opacity,
-                dc=dc,
-                sh_rest_channel_major=sh_rest_cm,
-                binding=binding,
-                num_faces=num_faces_out,
-            )
+        gva2_bytes = pack_gv_avatar_bytes(
+            local_xyz=local_xyz,
+            local_rot_wxyz=rot,
+            local_scale=local_scale,
+            opacity=opacity,
+            dc=dc,
+            sh_rest_channel_major=sh_rest_cm,
+            binding=binding,
+            num_faces=num_faces_out,
         )
+        if web_format == WebAssetFormat.GVA3:
+            gva3_bytes, gva3_report = compress_gv_avatar_bytes(gva2_bytes)
+            gv_avatar_path.write_bytes(gva3_bytes)
+            print(
+                f"[export-web] GVA3 {gva3_report.source_bytes:,} -> "
+                f"{gva3_report.compact_bytes:,} bytes ({gva3_report.ratio:.1%})"
+            )
+        else:
+            gv_avatar_path.write_bytes(gva2_bytes)
 
         expr_all = cast(NDArray[np.float32], fp["expr"].detach().cpu().numpy().astype(np.float32))
         rot_all = cast(

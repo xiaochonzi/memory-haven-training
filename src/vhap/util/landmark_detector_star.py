@@ -219,6 +219,12 @@ def draw_pts(img, pts, mode="pts", shift=4, color=(0, 255, 0), radius=1, thickne
 
 
 class LandmarkDetectorSTAR:
+    # Run v4 speed-up: reuse the previous frame's STAR landmarks as the face crop (video is
+    # temporally coherent) and only fall back to dlib HOG detection on a downscaled frame.
+    REUSE_MAX_SCALE_CHANGE = 0.25
+    REUSE_MAX_CENTER_SHIFT = 0.35
+    DETECT_MAX_SIDE = 960
+
     def __init__(
         self,
     ):
@@ -227,6 +233,8 @@ class LandmarkDetectorSTAR:
 
         self.detector = dlib.get_frontal_face_detector()
         self.shape_predictor = dlib.shape_predictor(predictor_path)
+        self._prev_box = None  # (scale, center_w, center_h) from previous STAR landmarks
+        self.stats = {"reused": 0, "detected": 0, "missed": 0}
 
         # facial landmark detector
         args = argparse.Namespace()
@@ -237,7 +245,76 @@ class LandmarkDetectorSTAR:
         device_ids = list(map(int, device_ids.split(",")))
         self.alignment = Alignment(args, model_path, dl_framework="pytorch", device_ids=device_ids)
 
+    @staticmethod
+    def _box_from_points(pts):
+        x1, x2 = float(pts[:, 0].min()), float(pts[:, 0].max())
+        y1, y2 = float(pts[:, 1].min()), float(pts[:, 1].max())
+        scale = min(x2 - x1, y2 - y1) / 200 * 1.05
+        return scale, (x2 + x1) / 2, (y2 + y1) / 2
+
+    def _detect_box_dlib(self, img):
+        """dlib HOG on a downscaled frame, 68-point shape on full resolution."""
+        h, w = img.shape[:2]
+        ds = min(1.0, self.DETECT_MAX_SIDE / float(max(h, w)))
+        small = cv2.resize(img, (int(w * ds), int(h * ds))) if ds < 1.0 else img
+        dets = self.detector(small, 1)
+        if len(dets) == 0 and ds < 1.0:
+            dets = self.detector(img, 1)
+            ds = 1.0
+        if len(dets) == 0:
+            return None, None
+        d = dets[0]
+        rect = dlib.rectangle(
+            int(d.left() / ds), int(d.top() / ds), int(d.right() / ds), int(d.bottom() / ds)
+        )
+        face = self.shape_predictor(img, rect)
+        shape = np.array([(face.part(i).x, face.part(i).y) for i in range(68)], dtype=np.float64)
+        return self._box_from_points(shape), rect
+
+    def _plausible(self, box, prev):
+        if prev is None:
+            return False
+        s, cw, ch = box
+        ps, pcw, pch = prev
+        if abs(s - ps) / max(ps, 1e-6) > self.REUSE_MAX_SCALE_CHANGE:
+            return False
+        return float(np.hypot(cw - pcw, ch - pch)) < self.REUSE_MAX_CENTER_SHIFT * ps * 200
+
     def detect_single_image(self, img):
+        h, w = img.shape[:2]
+        rect = None
+        lmks_px = None
+        if self._prev_box is not None:
+            cand = self.alignment.analyze(img, *self._prev_box)
+            cand_box = self._box_from_points(cand)
+            if self._plausible(cand_box, self._prev_box):
+                lmks_px = cand
+                self.stats["reused"] += 1
+        if lmks_px is None:
+            box, rect = self._detect_box_dlib(img)
+            if box is None:
+                self._prev_box = None
+                self.stats["missed"] += 1
+                return np.zeros(5) - 1, np.zeros([68, 3]) - 1
+            lmks_px = self.alignment.analyze(img, *box)
+            self.stats["detected"] += 1
+        self._prev_box = self._box_from_points(lmks_px)
+
+        lmks = np.concatenate([lmks_px, np.ones([lmks_px.shape[0], 1])], axis=1).astype(np.float32)  # (x, y, 1)
+        lmks[:, 0] /= w
+        lmks[:, 1] /= h
+        if rect is not None:
+            bbox = np.array([rect.left(), rect.top(), rect.right(), rect.bottom(), 1.0], dtype=np.float32)
+        else:
+            bbox = np.array(
+                [lmks_px[:, 0].min(), lmks_px[:, 1].min(), lmks_px[:, 0].max(), lmks_px[:, 1].max(), 1.0],
+                dtype=np.float32,
+            )
+        bbox[[0, 2]] /= w
+        bbox[[1, 3]] /= h
+        return bbox, lmks
+
+    def detect_single_image_legacy(self, img):
         bbox = self.detector(img, 1)
 
         if len(bbox) == 0:
@@ -303,6 +380,7 @@ def detect_dataset(dataset):
             bboxes[camera_id] = {}
         landmarks[camera_id][timestep_id] = lmks
         bboxes[camera_id][timestep_id] = bbox
+    logger.info(f"[STAR] crop reuse stats: {detector.stats}")
     return landmarks, bboxes
     
 
@@ -342,6 +420,7 @@ def detect_dataset_chunk(dataset, chunk_idx, num_chunks):
             bboxes[camera_id] = {}
         landmarks[camera_id][timestep_id] = lmks
         bboxes[camera_id][timestep_id] = bbox
+    logger.info(f"[STAR] crop reuse stats: {detector.stats}")
     return landmarks, bboxes
 
     

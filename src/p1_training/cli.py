@@ -7,7 +7,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from p1_training.assets import fetch_flame_assets
-from p1_training.enums import FlameAssetSource, PipelineStage, TrackingConst, TrainingConst
+from p1_training.bundle import build_training_bundle, is_stage_done, mark_stage_done
+from p1_training.enums import (
+    FlameAssetSource,
+    PipelineStage,
+    TrackingConst,
+    TrainingConst,
+    WebAssetFormat,
+)
 from p1_training.export_web import export_web_bundle
 from p1_training.merge import merge_orbit_and_dynamic_takes
 from p1_training.paths import (
@@ -21,9 +28,11 @@ from p1_training.paths import (
     build_pipeline_paths,
     discover_takes,
 )
+from p1_training.qa import run_avatar_qa
 from p1_training.schemas import TrackingConfig, TrainingConfig
 from p1_training.train_gv import run_gaussian_avatars_training
 from p1_training.vhap_track import export_vhap_as_nerf, run_vhap_tracking
+from p1_training.web_codec import compress_gv_avatar_file
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -138,6 +147,44 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Export DRV1 drive tracks for every merged take instead of legacy take2/take5 subset.",
     )
+    parser.add_argument(
+        "--web-format",
+        choices=[fmt.value for fmt in WebAssetFormat],
+        default=WebAssetFormat.GVA3.value,
+        help="gv_avatar.bin encoding for export-web (gva3 = compact quantized, default).",
+    )
+    parser.add_argument(
+        "--qa-dir",
+        type=Path,
+        default=None,
+        help="Output directory for --stage qa diagnostics (default: <work-dir>/qa).",
+    )
+    parser.add_argument(
+        "--qa-strict",
+        action="store_true",
+        help="Exit non-zero when the QA gate fails (use before deploying).",
+    )
+    parser.add_argument(
+        "--bundle-dir",
+        type=Path,
+        default=None,
+        help="Output directory for --stage bundle (default: <work-dir>/bundle).",
+    )
+    parser.add_argument(
+        "--bundle-keep-png",
+        action="store_true",
+        help="Keep original orbit PNGs in the bundle instead of JPEG (larger upload).",
+    )
+    parser.add_argument(
+        "--bundle-copy-video",
+        action="store_true",
+        help="Copy original take videos instead of re-encoding to H.264 at --fps.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-run stages even if a completion marker exists in <work-dir>/.stage_done.",
+    )
     return parser.parse_args(argv)
 
 
@@ -164,6 +211,50 @@ def main(argv: Sequence[str] | None = None) -> None:
             assets_dir=paths.flame_assets_dir,
         )
         print(status.model_dump_json(indent=2))
+        return
+
+    if selected_stage == PipelineStage.BUNDLE:
+        bundle_takes = discover_takes(paths.face_dynamic_dir, explicit_takes=args.takes)
+        bundle = build_training_bundle(
+            orbit_dir=paths.orbit_dir,
+            face_dynamic_dir=paths.face_dynamic_dir,
+            outer_ply=outer_ply or DEFAULT_OUTER_PLY_PATH,
+            takes=bundle_takes,
+            output_dir=args.bundle_dir or (paths.work_dir / "bundle"),
+            orbit_jpeg=not args.bundle_keep_png,
+            reencode_video=not args.bundle_copy_video,
+            fps=int(args.fps),
+        )
+        size_mb = bundle.archive_path.stat().st_size / 1e6
+        print(
+            f"[bundle] {bundle.archive_path} ({size_mb:.1f} MB, {len(bundle.files)} files, "
+            f"sha256={bundle.archive_sha256})"
+        )
+        return
+
+    if selected_stage == PipelineStage.COMPRESS_WEB:
+        gv_path = paths.web_out_dir / "gv_avatar.bin"
+        report = compress_gv_avatar_file(
+            gv_path,
+            gv_path,
+            backup_path=paths.work_dir / "gva_backup" / "gv_avatar.bin",
+        )
+        print(
+            f"[compress-web] {report.source_bytes:,} -> {report.compact_bytes:,} bytes "
+            f"({report.ratio:.1%}); splats={report.splat_count:,}"
+        )
+        return
+
+    if selected_stage == PipelineStage.QA:
+        qa_dir: Path = args.qa_dir or (paths.work_dir / "qa")
+        qa_report = run_avatar_qa(
+            paths.web_out_dir,
+            qa_dir,
+            reference_ply=outer_ply or DEFAULT_OUTER_PLY_PATH,
+        )
+        print(qa_report.model_dump_json(indent=2))
+        if args.qa_strict and not qa_report.passed:
+            raise SystemExit("[qa] FAILED seam gate; do not deploy this avatar")
         return
 
     if selected_stage == PipelineStage.ORBIT_BUILD:
@@ -211,31 +302,59 @@ def main(argv: Sequence[str] | None = None) -> None:
         resolution_scale=int(args.resolution),
     )
 
+    work_dir = paths.work_dir
+    upstream_ran = False
     for stage in stages:
+        # Markers are honored only until some stage actually re-runs (downstream is then stale).
+        resumable = selected_stage == PipelineStage.ALL and not args.force and not upstream_ran
         if stage == PipelineStage.TRACK:
             assert takes is not None
             for take in takes:
+                if resumable and is_stage_done(work_dir, stage.value, take):
+                    print(f"[track] {take} already done (marker) -> skip")
+                    continue
                 out_dir = run_vhap_tracking(take, paths, config=tracking_cfg)
+                upstream_ran = True
+                mark_stage_done(work_dir, stage.value, take, output=str(out_dir))
                 print(f"[track] {take} -> {out_dir}")
         elif stage == PipelineStage.EXPORT:
             assert takes is not None
             for take in takes:
+                if resumable and is_stage_done(work_dir, stage.value, take):
+                    print(f"[export] {take} already done (marker) -> skip")
+                    continue
                 export_dir = export_vhap_as_nerf(take, paths)
+                upstream_ran = True
+                mark_stage_done(work_dir, stage.value, take, output=str(export_dir))
                 print(f"[export] {take} -> {export_dir}")
+        elif resumable and is_stage_done(work_dir, stage.value):
+            print(f"[{stage.value}] already done (marker) -> skip")
         elif stage == PipelineStage.MERGE:
             assert takes is not None
             manifest = merge_orbit_and_dynamic_takes(paths, takes)
+            upstream_ran = True
+            mark_stage_done(work_dir, stage.value)
             print(manifest.model_dump_json(indent=2))
         elif stage == PipelineStage.TRAIN:
             ckpt_dir = run_gaussian_avatars_training(paths, config=training_cfg)
+            upstream_ran = True
+            mark_stage_done(work_dir, stage.value, output=str(ckpt_dir))
             print(f"[train] finished -> {ckpt_dir}")
         elif stage == PipelineStage.EXPORT_WEB:
             summary = export_web_bundle(
                 paths,
                 iteration=training_cfg.iterations,
                 export_all_takes=bool(args.export_all_takes),
+                web_format=WebAssetFormat(args.web_format),
             )
+            mark_stage_done(work_dir, stage.value)
             print(summary.model_dump_json(indent=2))
+            qa_after = run_avatar_qa(
+                paths.web_out_dir,
+                args.qa_dir or (work_dir / "qa"),
+                reference_ply=outer_ply or DEFAULT_OUTER_PLY_PATH,
+            )
+            print(qa_after.model_dump_json(indent=2))
 
 
 if __name__ == "__main__":

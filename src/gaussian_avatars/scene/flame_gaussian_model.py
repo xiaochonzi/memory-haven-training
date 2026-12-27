@@ -18,6 +18,13 @@ from utils.graphics_utils import compute_face_orientation
 # from pytorch3d.transforms import matrix_to_quaternion
 from roma import rotmat_to_unitquat, quat_xyzw_to_wxyz
 
+# Run v4 per-face densification caps (multiples of the warm-start splat count per face)
+DENSIFY_GROWTH_SKIN = 1.6
+DENSIFY_GROWTH_EYE_SKIN = 1.25
+DENSIFY_GROWTH_LEARNABLE = 8.0
+DENSIFY_MIN_CAP_SKIN = 2.0
+DENSIFY_MIN_CAP_LEARNABLE = 8.0
+
 
 class FlameGaussianModel(GaussianModel):
     def __init__(self, sh_degree : int, disable_flame_static_offset=False, not_finetune_flame_params=False, n_shape=300, n_expr=100):
@@ -69,6 +76,16 @@ class FlameGaussianModel(GaussianModel):
                 self.eye_region_face_mask = torch.from_numpy(
                     np.asarray(data["eye_region_face_mask"], dtype=np.bool_)
                 ).to(dtype=torch.bool, device="cuda")
+            inner_anchor_w = (
+                np.asarray(data["inner_anchor_weight"], dtype=np.float32)
+                if "inner_anchor_weight" in data
+                else None
+            )
+            learnable_faces = (
+                np.asarray(data["learnable_face_mask"], dtype=np.bool_)
+                if "learnable_face_mask" in data
+                else None
+            )
 
         n_pts = int(inner_xyz.shape[0])
         binding_t = torch.from_numpy(inner_bind).to(dtype=torch.long, device="cuda")
@@ -104,10 +121,34 @@ class FlameGaussianModel(GaussianModel):
         self.max_radii2D = torch.zeros((n_pts,), device="cuda")
         self.active_sh_degree = self.max_sh_degree
         self.is_warm_started = True
+
+        # Run v4 single-source skin: remember P0 appearance of anchored splats (kept in sync through
+        # densify/prune by GaussianModel.point_aux) and cap per-face densification so face skin is
+        # refined rather than re-grown from low-resolution video.
+        self.point_aux = {}
+        if inner_anchor_w is not None and inner_anchor_w.shape[0] == n_pts:
+            self.point_aux = {
+                "anchor_w": torch.from_numpy(inner_anchor_w).float().cuda(),
+                "anchor_dc": self._features_dc.detach().clone(),
+                "anchor_rest": self._features_rest.detach().clone(),
+                "anchor_op": op_clamped.squeeze(1).detach().clone(),
+            }
+        counts = self.binding_counter.float()
+        growth = torch.full_like(counts, DENSIFY_GROWTH_SKIN)
+        min_cap = torch.full_like(counts, DENSIFY_MIN_CAP_SKIN)
+        if self.eye_region_face_mask is not None and self.eye_region_face_mask.numel() == total_faces:
+            growth[self.eye_region_face_mask] = DENSIFY_GROWTH_EYE_SKIN
+        if learnable_faces is not None and learnable_faces.shape[0] == total_faces:
+            learn_t = torch.from_numpy(learnable_faces).to(device="cuda")
+            growth[learn_t] = DENSIFY_GROWTH_LEARNABLE
+            min_cap[learn_t] = DENSIFY_MIN_CAP_LEARNABLE
+        self.face_densify_cap = torch.maximum(torch.ceil(counts * growth), min_cap).to(torch.int32)
+
         self.select_mesh_by_timestep(0)
         print(
             f"[OuterShell] Warm-started {n_pts} inner FLAME Gaussians from P0 + oral seeds "
-            f"(SH degree {self.active_sh_degree})"
+            f"(SH degree {self.active_sh_degree}); anchored="
+            f"{int((self.point_aux['anchor_w'] > 0).sum()) if self.point_aux else 0}"
         )
 
     def apply_metric_safety_clamps(

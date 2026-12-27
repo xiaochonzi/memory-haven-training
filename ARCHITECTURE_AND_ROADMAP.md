@@ -1,7 +1,7 @@
 # `p1-training` 技术架构、实现原理、现存问题与演进计划
 
 > **文档定位**：本文档系统阐述 [`p1-training/`](./)（独立 Git 仓库 `xiaochonzi/memory-haven-training`，分支 `master`）的完整实现架构、各阶段核心算法原理、工程设计取舍、当前遗留问题及下一步优化路线。  
-> **最后更新**：2026-12-26（对应生产定版 Run v3：`GVA2` SH3 · `519,727` 高斯点 · 离线建模 / 在线语音驱动解耦后架构）  
+> **最后更新**：2026-12-27（阶段 A 全部落地 + Run v4 瑕疵修复代码合入：`GVA3` 3× 压缩格式 `124.7 MB → 41.6 MB`、`--stage qa` 接缝质检、`--stage bundle` + 断点续跑、STAR 帧间框复用提速，以及 F1–F5 单来源皮肤锚定与覆盖度/眼周密度控制；待 Colab Run v4 实测重训）  
 > **配套文档**：实操运维与 Colab 排错见 [`COLAB_RUNBOOK.md`](./COLAB_RUNBOOK.md)；仓库总览见 [`README.md`](./README.md)。
 
 ---
@@ -248,15 +248,22 @@ p1-training/
 
 围绕上述问题，按投入产出比划分为三个递进阶段：
 
-### 阶段 A（短期 · 1–2 周）：资产瘦身、追踪提速与“换人一键化”
+### 阶段 A（短期 · 1–2 周）：资产瘦身、追踪提速与“换人一键化” — ✅ 代码已全部落地（2026-12-27）
 
-1. **`GVA2` 高斯剪枝与紧凑二进制格式（`GVA3` / Quantized `GVA2`）**：
-   - 在 `export_web.py` 增加基于不透明度×尺度贡献度的外层安全剪枝 + `SH1..SH3` float16 / 8-bit 量化（位置保留 float32，旋转四元数 16-bit 紧凑存储），目标将 `gv_avatar.bin` 从 **`124.7 MB` 压降至 `25–35 MB`**（画质 PSNR 损失 `< 0.2 dB`），大幅降低 Web 与 iOS 内存与加载时间。
-2. **GPU 加速关键点检测，将 `track` 耗时压缩 5×**：
-   - 将 CPU STAR 检测替换为支持 CUDA 批处理的 2D 人脸/虹膜关键点检测器（如 FAN / MediaPipe GPU / ONNX CUDA），或支持在本地 Apple Silicon 并行预处理后仅上传紧凑 `.npz` 地标，目标将 5 段视频追踪耗时从 ~60 分钟压至 **< 10 分钟**。
-3. **跨端编排与“新人物一键建档”**：
-   - 补齐 `orbit-build` 的 Linux/CUDA 可选后端（或一键同步脚本），支持通过单一配置清单自动完成：`samples/<new_subject>/` 校验 → `orbit-build` → 数据增量同步（直传对象存储/Google Drive/SSH）→ 云端断点续训 → 自动回传与 SHA256 校验 → 自动生成 8 机位 + 说话对比验收报告；
-   - 拿至少 2 位不同特征的新人物（如戴眼镜、短发男性、不同光照）做泛化回归，打磨瞳孔检测与外壳贴合边界鲁棒性。
+1. **✅ `GVA3` 紧凑二进制格式（[`web_codec.py`](./src/p1_training/web_codec.py) + `flameAvatar.ts`）**：
+   - `local_xyz` 保留 `float32`，`rot/log_scale/dc` 量化为 `float16`，`opacity` 为 `uint8`，`SH1..SH3` 按每通道系数 abs-max 量化为 `int8`，`binding` 为 `uint16`（80 B/点 vs `GVA2` 240 B/点）；
+   - 线上 `gv_avatar.bin` 已无损转换并备份原档至 `samples/current_subject/p1_eval/run_v3_gva2_backup/gv_avatar.bin`：**`124.73 MB → 41.58 MB`（压缩至 33.3%）**，Web 端解码与原 `GVA2` 逐属性数值校验全绿。
+2. **✅ 接缝自动质检关卡（[`qa.py`](./src/p1_training/qa.py)，`p1-train --stage qa [--qa-strict]`）**：
+   - 自动按全量 SH3 评估内外层接缝亮度差（门禁 `≤ 0.03`）、接缝覆盖度比（门禁 `≥ 0.80`）与内层相对 P0 原皮亮度漂移（门禁 `≤ 0.04`）；已记录 Run v3 基线（`seam_luma_diff=0.157`, `seam_coverage_ratio=0.362`, `inner_luma_drift=+0.046`）。
+3. **✅ Run v4 瑕疵治本方案（F1–F5，待 Colab 重训实测）**：
+   - **F1 单来源皮肤锚定 + 局部皮肤面深度裁剪**：`outer_shell.py` 估计每面局部 P0 皮肤高度避免脸颊可见点被误删，扩展过渡带，并在 `flame_gaussian_model.py` / `train.py` 加入 `anchor_dc / anchor_rest / anchor_op` 锚定损失，让皮肤锁定环绕高清原色；
+   - **F2 眼周监督收紧**：`merge.py` 将环绕眼部软遮挡收窄至虹膜核心（`±7×4.5 mm`），眼睑与眼下皮肤恢复高清环绕监督；
+   - **F3 全景前景覆盖度损失**：`train.py` 新增 `_build_alpha_weight_map`（`LAMBDA_ALPHA=0.40`），要求前景内渲染不透明度匹配抠图掩码；
+   - **F4 按面密度上限**：`gaussian_model.py` / `flame_gaussian_model.py` 区分皮肤面（`1.6×`）、眼周皮肤（`1.25×`）与可学习区域（眼球/口腔/牙齿 `8.0×`）的增密上限，杜绝眼周堆叠发糊；
+   - **F5 下颌与过渡带覆盖保护**：扩大下巴下方内层延伸并保护过渡带 Partition-of-Unity 覆盖率。
+4. **✅ 追踪提速 + 一键打包与断点续跑（`landmark_detector_star.py`, [`bundle.py`](./src/p1_training/bundle.py)）**：
+   - STAR 检测器优先沿用上一帧人脸框，仅在尺度/位移超阈值或首帧时在缩半图上回退 dlib HOG；
+   - 新增 `p1-train --stage bundle` 自动组装最小训练包 `p1_bundle.tar.gz` + SHA-256 清单，并在 `<work-dir>/.stage_done/` 写入阶段完成标记支持 `--stage all` 断线自动跳过已完成阶段（上游重跑时自动失效下游标记）。
 
 ### 阶段 B（中期 · P2 采集升级与画质跃升）
 

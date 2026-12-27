@@ -48,6 +48,12 @@ ORBIT_SAMPLE_PROBABILITY = 0.50
 ORBIT_IRIS_SOFT_FLOOR = 0.28
 DYNAMIC_SKIN_BASE_WEIGHT = 0.12
 MAX_INNER_SPLATS = 90_000
+# Run v4: single-source skin appearance anchoring + seam coverage (alpha) supervision
+LAMBDA_ANCHOR_DC = 0.08
+LAMBDA_ANCHOR_REST = 0.04
+LAMBDA_ANCHOR_OPACITY = 0.05
+LAMBDA_ALPHA = 0.40
+ALPHA_DYN_ELLIPSE_GROW = 1.25
 _COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
@@ -222,6 +228,35 @@ def _build_spatial_weight_map(viewpoint_cam, height: int, width: int) -> torch.T
             weight = weight * cut_w
 
     return weight
+
+
+def _build_alpha_weight_map(viewpoint_cam, height: int, width: int) -> torch.Tensor:
+    """Coverage-supervision weight: whole frame for orbit views, grown face ellipse for video.
+
+    Unlike the RGB weight map this never zeroes the eye region or the face perimeter, so the
+    rendered opacity is pushed to match the matte exactly across the inner/outer seam.
+    """
+    roi_meta = getattr(viewpoint_cam, "roi_meta", None)
+    ones = torch.ones((1, height, width), dtype=torch.float32, device="cuda")
+    if not isinstance(roi_meta, dict) or bool(roi_meta.get("is_orbit", False)):
+        return ones
+    ell = roi_meta.get("inner_ellipse")
+    if not (isinstance(ell, list) and len(ell) == 4):
+        return ones
+    sx = float(width) / max(1.0, float(getattr(viewpoint_cam, "orig_width", width)))
+    sy = float(height) / max(1.0, float(getattr(viewpoint_cam, "orig_height", height)))
+    xs, ys = _get_pixel_grid(height, width)
+    return _smooth_ellipse_mask(
+        xs,
+        ys,
+        float(ell[0]) * sx,
+        float(ell[1]) * sy,
+        float(ell[2]) * sx * ALPHA_DYN_ELLIPSE_GROW,
+        float(ell[3]) * sy * ALPHA_DYN_ELLIPSE_GROW,
+        power=2.4,
+        inner_r=0.90,
+        fade_w=0.20,
+    )
 
 
 def _patch_l1_ssim_loss(
@@ -484,11 +519,12 @@ def training(
             fg_premult = (gt_image - (1.0 - alpha_m)).clamp(0.0, 1.0)
             gt_image = fg_premult + bg_iter[:, None, None] * (1.0 - alpha_m)
             if render_pkg.get("alpha") is not None:
-                alpha_w_sum = weight_map.sum().clamp_min(64.0)
+                alpha_weight = _build_alpha_weight_map(viewpoint_cam, img_h, img_w)
+                alpha_w_sum = alpha_weight.sum().clamp_min(64.0)
                 losses["alpha"] = (
-                    ((render_pkg["alpha"] - alpha_m).abs() * weight_map).sum()
+                    ((render_pkg["alpha"] - alpha_m).abs() * alpha_weight).sum()
                     / alpha_w_sum
-                    * 0.15
+                    * LAMBDA_ALPHA
                 )
 
         pred_masked = image * weight_map + gt_image.detach() * (1.0 - weight_map)
@@ -577,6 +613,19 @@ def training(
             if t_seq_i >= 1:
                 losses["light_reg"] = lighting_adapter.regularization_loss(t_seq_i)
 
+        aux = getattr(gaussians, "point_aux", None)
+        if aux and "anchor_w" in aux and aux["anchor_w"].shape[0] == gaussians._xyz.shape[0]:
+            a_w = aux["anchor_w"]
+            a_sum = a_w.sum().clamp_min(1.0)
+            d_dc = (gaussians._features_dc - aux["anchor_dc"]).abs().mean(dim=(1, 2))
+            d_rest = (gaussians._features_rest - aux["anchor_rest"]).abs().mean(dim=(1, 2))
+            d_op = F.relu(aux["anchor_op"] - gaussians.get_opacity.squeeze(1))
+            losses["anchor"] = (
+                LAMBDA_ANCHOR_DC * (a_w * d_dc).sum()
+                + LAMBDA_ANCHOR_REST * (a_w * d_rest).sum()
+                + LAMBDA_ANCHOR_OPACITY * (a_w * d_op).sum()
+            ) / a_sum
+
         losses["total"] = sum([v for _, v in losses.items()])
         losses["total"].backward()
 
@@ -604,6 +653,10 @@ def training(
                     postfix["roi"] = f"{losses['roi'].item():.{5}f}"
                 if "scale" in losses:
                     postfix["scale"] = f"{losses['scale'].item():.{6}f}"
+                if "anchor" in losses:
+                    postfix["anchor"] = f"{losses['anchor'].item():.{5}f}"
+                if "alpha" in losses:
+                    postfix["alpha"] = f"{losses['alpha'].item():.{5}f}"
                 postfix["pts"] = str(int(gaussians._xyz.shape[0]))
                 progress_bar.set_postfix(postfix)
                 progress_bar.update(10)

@@ -27,6 +27,9 @@ class PipelineStage(StrEnum):
     MERGE = "merge"
     TRAIN = "train"
     EXPORT_WEB = "export-web"
+    COMPRESS_WEB = "compress-web"
+    QA = "qa"
+    BUNDLE = "bundle"
     ALL = "all"
 
 
@@ -43,7 +46,26 @@ class WebBinaryMagic(StrEnum):
     FLAME_MODEL = "FLM1"
     GV_AVATAR = "GVA1"
     GV_AVATAR_SH3 = "GVA2"
+    GV_AVATAR_COMPACT = "GVA3"
     DRIVE_TRACK = "DRV1"
+
+
+class WebAssetFormat(StrEnum):
+    """Selectable on-disk ``gv_avatar.bin`` encodings emitted by ``export-web``."""
+
+    GVA2 = "gva2"
+    GVA3 = "gva3"
+
+
+class Gva3Const(IntEnum):
+    """Byte layout constants of the compact ``GVA3`` quantized Gaussian avatar format."""
+
+    HEADER_BYTES = 80
+    SH_COEFFS_PER_CHANNEL = 15
+    SH_INT8_MAX = 127
+    OPACITY_U8_MAX = 255
+    MAX_U16_FACE_INDEX = 65535
+    FLAG_LOG_SCALE = 1
 
 
 class FlameTopologyConst(IntEnum):
