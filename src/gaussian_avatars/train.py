@@ -721,12 +721,12 @@ def training(
                                 ch = min(ORBIT_LPIPS_CROP_PX, by1 - by0)
                                 if cw >= 64 and ch >= 64:
                                     rx0 = bx0 + (
-                                        randint(0, max(0, (bx1 - bx0) - cw))
+                                        random.randint(0, max(0, (bx1 - bx0) - cw))
                                         if (bx1 - bx0) > cw
                                         else 0
                                     )
                                     ry0 = by0 + (
-                                        randint(0, max(0, (by1 - by0) - ch))
+                                        random.randint(0, max(0, (by1 - by0) - ch))
                                         if (by1 - by0) > ch
                                         else 0
                                     )
