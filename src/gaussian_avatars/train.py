@@ -44,17 +44,25 @@ try:
 except ImportError:
     TENSORBOARD_FOUND = False
 
-ORBIT_SAMPLE_PROBABILITY = 0.50
+ORBIT_SAMPLE_PROBABILITY = 0.54
 ORBIT_IRIS_SOFT_FLOOR = 0.28
-DYNAMIC_SKIN_BASE_WEIGHT = 0.12
-MAX_INNER_SPLATS = 90_000
-# Run v4: single-source skin appearance anchoring + seam coverage (alpha) supervision
-LAMBDA_ANCHOR_DC = 0.08
-LAMBDA_ANCHOR_REST = 0.04
-LAMBDA_ANCHOR_OPACITY = 0.05
+# Run v5 pure-3DGS: strict 0.0 RGB supervision from low-res dynamic video onto static skin!
+# Dynamic frames supervise ONLY dynamic eye/mouth/oral/teeth ROIs + grown silhouette alpha.
+DYNAMIC_SKIN_BASE_WEIGHT = 0.0
+MAX_INNER_SPLATS = 115_000
+# Run v5: single-source skin appearance anchoring + SH2/SH3 blotch suppression + flat-surfel skin
+LAMBDA_ANCHOR_DC = 0.12
+LAMBDA_ANCHOR_REST = 0.05
+LAMBDA_ANCHOR_OPACITY = 0.06
+LAMBDA_SKIN_SH_HIGH = 0.06
+LAMBDA_SURFEL_FLAT = 0.25
+SURFEL_SKIN_MAX_THICKNESS_M = 0.00035
+SURFEL_SKIN_OFFSET_TOL_M = 0.00065
+LAMBDA_ORBIT_EDGE = 0.15
 LAMBDA_ALPHA = 0.40
 ALPHA_DYN_ELLIPSE_GROW = 1.25
 _COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_SOBEL_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _preload_orbit_cameras_to_gpu(orbit_cams) -> bool:
@@ -150,6 +158,24 @@ def _build_spatial_weight_map(viewpoint_cam, height: int, width: int) -> torch.T
     weight = torch.ones((1, height, width), dtype=torch.float32, device="cuda")
 
     if is_orbit:
+        orbit_face_skin_w = float(roi_meta.get("orbit_face_skin_weight", 1.0))
+        raw_fbox = roi_meta.get("face_box")
+        if (
+            orbit_face_skin_w < 0.999
+            and isinstance(raw_fbox, list)
+            and len(raw_fbox) == 4
+        ):
+            cx_f = 0.5 * (float(raw_fbox[0]) + float(raw_fbox[2])) * sx
+            cy_f = 0.5 * (float(raw_fbox[1]) + float(raw_fbox[3])) * sy
+            rx_f = max(8.0, 0.42 * (float(raw_fbox[2]) - float(raw_fbox[0])) * sx)
+            ry_f = max(8.0, 0.44 * (float(raw_fbox[3]) - float(raw_fbox[1])) * sy)
+            face_env = _smooth_ellipse_mask(
+                xs, ys, cx_f, cy_f, rx_f, ry_f, power=2.4, inner_r=0.72, fade_w=0.35
+            )
+            # Steep overhead/low-angle rings keep 1.0 on hair crown & under-chin while letting
+            # eye-level views dominate central cheek/forehead pore supervision.
+            weight = weight * (1.0 - (1.0 - orbit_face_skin_w) * face_env)
+
         softboxes = roi_meta.get("orbit_iris_softboxes")
         if isinstance(softboxes, list):
             for item in softboxes:
@@ -257,6 +283,43 @@ def _build_alpha_weight_map(viewpoint_cam, height: int, width: int) -> torch.Ten
         inner_r=0.90,
         fade_w=0.20,
     )
+
+
+def _get_sobel_kernels(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    cached = _SOBEL_CACHE.get(device)
+    if cached is not None:
+        return cached
+    kx = (
+        torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], device=device)
+        .div_(8.0)
+        .view(1, 1, 3, 3)
+        .repeat(3, 1, 1, 1)
+    )
+    ky = (
+        torch.tensor([[-1.0, -2.0, -1.0], [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]], device=device)
+        .div_(8.0)
+        .view(1, 1, 3, 3)
+        .repeat(3, 1, 1, 1)
+    )
+    _SOBEL_CACHE[device] = (kx, ky)
+    return kx, ky
+
+
+def _patch_sobel_grad_loss(
+    pred_masked: torch.Tensor,
+    gt_img: torch.Tensor,
+    box_tuple,
+) -> torch.Tensor:
+    """High-frequency Sobel gradient L1 loss preserving skin pores, lashes, brows, and lip borders."""
+    x0, y0, x1, y1 = box_tuple
+    p_pred = pred_masked[:, y0:y1, x0:x1].unsqueeze(0)
+    p_gt = gt_img[:, y0:y1, x0:x1].unsqueeze(0)
+    kx, ky = _get_sobel_kernels(pred_masked.device)
+    gx_p = F.conv2d(p_pred, kx, padding=1, groups=3)
+    gy_p = F.conv2d(p_pred, ky, padding=1, groups=3)
+    gx_g = F.conv2d(p_gt, kx, padding=1, groups=3)
+    gy_g = F.conv2d(p_gt, ky, padding=1, groups=3)
+    return (gx_p - gx_g).abs().mean() + (gy_p - gy_g).abs().mean()
 
 
 def _patch_l1_ssim_loss(
@@ -538,7 +601,11 @@ def training(
         if isinstance(roi_meta, dict):
             sx = float(img_w) / max(1.0, float(getattr(viewpoint_cam, "orig_width", img_w)))
             sy = float(img_h) / max(1.0, float(getattr(viewpoint_cam, "orig_height", img_h)))
+            is_eye_orbit = bool(roi_meta.get("is_orbit", False)) and bool(
+                roi_meta.get("is_eye_level", True)
+            )
             roi_accum = None
+            edge_accum = None
             roi_weight_total = 0.0
             for key, w_roi in (("face_box", 1.5), ("mouth_box", 2.2), ("eyes_box", 2.2)):
                 raw_box = roi_meta.get(key)
@@ -549,9 +616,16 @@ def training(
                             pred_masked, gt_image, scaled_box, opt.lambda_dssim
                         ) * w_roi
                         roi_accum = term if roi_accum is None else (roi_accum + term)
+                        if is_eye_orbit:
+                            e_term = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box) * w_roi
+                            edge_accum = e_term if edge_accum is None else (edge_accum + e_term)
                         roi_weight_total += w_roi
             if roi_accum is not None and roi_weight_total > 0.0:
                 losses["roi"] = roi_accum / max(1.0, roi_weight_total * 0.5)
+            if edge_accum is not None and roi_weight_total > 0.0:
+                losses["edge"] = (
+                    edge_accum / max(1.0, roi_weight_total)
+                ) * LAMBDA_ORBIT_EDGE
 
         if gaussians.binding is not None and visibility_filter.any():
             if opt.metric_xyz:
@@ -620,11 +694,29 @@ def training(
             d_dc = (gaussians._features_dc - aux["anchor_dc"]).abs().mean(dim=(1, 2))
             d_rest = (gaussians._features_rest - aux["anchor_rest"]).abs().mean(dim=(1, 2))
             d_op = F.relu(aux["anchor_op"] - gaussians.get_opacity.squeeze(1))
+            # Suppress noisy SH2/SH3 view-dependent exposure blotches on anchored skin while
+            # leaving SH0+SH1 diffuse skin shading and eyeball/cornea (anchor_w=0) full SH3 free!
+            if gaussians._features_rest.shape[1] > 3:
+                d_sh_high = gaussians._features_rest[:, 3:, :].pow(2).mean(dim=(1, 2))
+            else:
+                d_sh_high = torch.zeros_like(d_dc)
             losses["anchor"] = (
                 LAMBDA_ANCHOR_DC * (a_w * d_dc).sum()
                 + LAMBDA_ANCHOR_REST * (a_w * d_rest).sum()
                 + LAMBDA_ANCHOR_OPACITY * (a_w * d_op).sum()
+                + LAMBDA_SKIN_SH_HIGH * (a_w * d_sh_high).sum()
             ) / a_sum
+
+            # Flat-surfel skin manifold regularization: compress skin Gaussians into a crisp
+            # single-layer thin sheet hugging the FLAME surface instead of a multi-layer sponge.
+            if gaussians.binding is not None and gaussians.face_scaling is not None:
+                min_ws = gaussians.get_scaling.min(dim=1).values
+                sf_b = gaussians.face_scaling[gaussians.binding].squeeze(-1)
+                normal_off_m = (gaussians._xyz[:, 1] * sf_b).abs()
+                surfel_pen = F.relu(min_ws - SURFEL_SKIN_MAX_THICKNESS_M) + F.relu(
+                    normal_off_m - SURFEL_SKIN_OFFSET_TOL_M
+                )
+                losses["surfel"] = LAMBDA_SURFEL_FLAT * (a_w * surfel_pen).sum() / a_sum
 
         losses["total"] = sum([v for _, v in losses.items()])
         losses["total"].backward()

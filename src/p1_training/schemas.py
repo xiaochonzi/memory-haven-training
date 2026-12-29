@@ -98,6 +98,21 @@ class MergeManifest(BaseModel):
         ge=1,
         description="Count of trainable inner-face FLAME triangles.",
     )
+    orbit_refined_6dof_views: int = Field(
+        default=0,
+        ge=0,
+        description="Count of eye-level orbit cameras improved by 6-DoF sub-pixel refinement.",
+    )
+    orbit_photometric_err_before: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Mean orbit facial photometric error before 6-DoF refinement.",
+    )
+    orbit_photometric_err_after: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Mean orbit facial photometric error after 6-DoF refinement.",
+    )
 
 
 class TrackingConfig(BaseModel):

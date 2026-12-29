@@ -18,11 +18,11 @@ from utils.graphics_utils import compute_face_orientation
 # from pytorch3d.transforms import matrix_to_quaternion
 from roma import rotmat_to_unitquat, quat_xyzw_to_wxyz
 
-# Run v4 per-face densification caps (multiples of the warm-start splat count per face)
-DENSIFY_GROWTH_SKIN = 1.6
-DENSIFY_GROWTH_EYE_SKIN = 1.25
+# Run v5 pure-3DGS per-face densification caps: finer pore-scale skin surfels without eye bloat
+DENSIFY_GROWTH_SKIN = 2.4
+DENSIFY_GROWTH_EYE_SKIN = 1.35
 DENSIFY_GROWTH_LEARNABLE = 8.0
-DENSIFY_MIN_CAP_SKIN = 2.0
+DENSIFY_MIN_CAP_SKIN = 3.0
 DENSIFY_MIN_CAP_LEARNABLE = 8.0
 
 
@@ -154,15 +154,15 @@ class FlameGaussianModel(GaussianModel):
     def apply_metric_safety_clamps(
         self,
         min_world_scale=0.00012,
-        max_skin_world_scale=0.0028,
-        max_eye_world_scale=0.0020,
-        max_anisotropy=4.0,
-        max_eye_outward_normal=0.0011,
-        max_skin_outward_normal=0.0012,
+        max_skin_world_scale=0.0022,
+        max_eye_world_scale=0.0019,
+        max_anisotropy=4.5,
+        max_eye_outward_normal=0.0010,
+        max_skin_outward_normal=0.0009,
         min_eye_inward_normal=-0.0038,
-        min_skin_inward_normal=-0.0140,
+        min_skin_inward_normal=-0.0028,
         max_eye_tangential=0.0042,
-        max_skin_tangential=0.0075,
+        max_skin_tangential=0.0068,
     ):
         if self.binding is None or self._scaling.numel() == 0:
             return

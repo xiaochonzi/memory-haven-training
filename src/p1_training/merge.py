@@ -34,7 +34,12 @@ from p1_training.enums import (
     WHITE_BG_VALUE,
     FlameTopologyConst,
 )
-from p1_training.flame_topology import LIP_INSIDE_RING_LOWER_VIDS, LIP_INSIDE_RING_UPPER_VIDS
+from p1_training.flame_topology import (
+    LIP_INSIDE_RING_LOWER_VIDS,
+    LIP_INSIDE_RING_UPPER_VIDS,
+    resolve_topology_for_mesh,
+)
+from p1_training.orbit_polish import polish_orbit_cameras_and_exposures
 from p1_training.outer_shell import (
     PROCEDURAL_TEETH_START_VID,
     InnerFaceAnatomy,
@@ -682,7 +687,16 @@ def merge_orbit_and_dynamic_takes(
     merged_frames: list[dict[str, object]] = []
     orbit_skin_samples: list[NDArray[np.float64]] = []
 
-    for idx, frame in enumerate(orbit_raw_frames):
+    # Preload & principal-point-recenter all orbit frames, then run GNM-inspired 6-DoF sub-pixel
+    # facial camera refinement + frontal-anchored exposure normalization across the orbit ring.
+    pre_comp_pils: list[Image.Image] = []
+    pre_mask_pils: list[Image.Image | None] = []
+    pre_images_u8: list[NDArray[np.uint8]] = []
+    pre_masks_u8: list[NDArray[np.uint8] | None] = []
+    pre_c2ws: list[NDArray[np.float64]] = []
+    pre_fovxs: list[float] = []
+
+    for frame in orbit_raw_frames:
         rel_img = str(frame["file_path"])
         img_path = paths.orbit_dir / rel_img
         mask_path = _resolve_orbit_mask_path(paths.orbit_dir, frame, rel_img)
@@ -704,19 +718,83 @@ def merge_orbit_and_dynamic_takes(
                     mask_pil, colmap_pp[0], colmap_pp[1], is_mask=True
                 )
 
+        raw_c2w = np.asarray(frame["transform_matrix"], dtype=np.float64)
+        if orbit_world_frame == UPRIGHT_CANONICAL_WORLD_FRAME:
+            canon_c2w_init = raw_c2w
+        elif orbit_world_frame == UPRIGHT_WORLD_FRAME:
+            canon_c2w_init = t_col_to_upcan @ (UPRIGHT_WORLD_FLIP @ raw_c2w)
+        else:
+            canon_c2w_init = t_col_to_upcan @ raw_c2w
+
+        fovx_i = float(cast(float, frame.get("camera_angle_x", shared_orbit_fovx)))
+        pre_comp_pils.append(composited)
+        pre_mask_pils.append(mask_pil)
+        pre_images_u8.append(np.asarray(composited, dtype=np.uint8))
+        pre_masks_u8.append(np.asarray(mask_pil, dtype=np.uint8) if mask_pil is not None else None)
+        pre_c2ws.append(canon_c2w_init)
+        pre_fovxs.append(fovx_i)
+
+    topo_orbit = resolve_topology_for_mesh(
+        faces_np, lbs_np.astype(np.float64), paths.flame_assets_dir
+    )
+    static_skin_faces = topo_orbit.exterior_skin_faces & (~topo_orbit.aperture_faces)
+    refined_orbit_c2ws, orbit_fg_gains, orbit_telems, orbit_summary = (
+        polish_orbit_cameras_and_exposures(
+            images_rgb_u8=pre_images_u8,
+            fg_masks_u8=pre_masks_u8,
+            opengl_c2ws=pre_c2ws,
+            fovxs_rad=pre_fovxs,
+            verts_world=verts_orbit,
+            faces=faces_np,
+            skin_face_mask=static_skin_faces,
+            head_center_world=anatomy.eye_mid,
+        )
+    )
+    print(
+        f"[Merge] Orbit 6-DoF + exposure polish: anchor={orbit_summary.anchor_frame_index}, "
+        f"eye_level={orbit_summary.eye_level_views}/{len(orbit_raw_frames)}, "
+        f"refined_6dof={orbit_summary.refined_views}, "
+        f"photometric_err={orbit_summary.mean_err_before:.4f} -> {orbit_summary.mean_err_after:.4f}"
+    )
+    (out_dir / "orbit_polish_telemetry.json").write_text(
+        json.dumps(
+            {
+                "summary": orbit_summary.model_dump(),
+                "frames": [t.model_dump() for t in orbit_telems],
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for idx, frame in enumerate(orbit_raw_frames):
+        composited = pre_comp_pils[idx]
+        mask_pil = pre_mask_pils[idx]
+        gain_i = orbit_fg_gains[idx]
+        if float(np.max(np.abs(gain_i - 1.0))) > 1e-4:
+            comp_f = pre_images_u8[idx].astype(np.float32)
+            if pre_masks_u8[idx] is not None:
+                alpha_f = (
+                    cast(NDArray[np.uint8], pre_masks_u8[idx]).astype(np.float32)[..., None]
+                    / WHITE_BG_VALUE
+                )
+                fg_est = (comp_f - WHITE_BG_VALUE * (1.0 - alpha_f)) / np.maximum(alpha_f, 1e-3)
+                fg_gained = np.clip(fg_est * gain_i.reshape(1, 1, 3), 0.0, WHITE_BG_VALUE)
+                out_rgb = fg_gained * alpha_f + WHITE_BG_VALUE * (1.0 - alpha_f)
+            else:
+                out_rgb = np.clip(comp_f * gain_i.reshape(1, 1, 3), 0.0, WHITE_BG_VALUE)
+            composited = Image.fromarray(
+                np.clip(np.rint(out_rgb), 0.0, WHITE_BG_VALUE).astype(np.uint8), mode="RGB"
+            )
+
         out_img_name = f"orbit_{idx:04d}.jpg"
         composited.save(out_dir / "images" / out_img_name, quality=JPEG_SAVE_QUALITY)
 
-        raw_c2w = np.asarray(frame["transform_matrix"], dtype=np.float64)
-        if orbit_world_frame == UPRIGHT_CANONICAL_WORLD_FRAME:
-            canon_c2w = raw_c2w
-        elif orbit_world_frame == UPRIGHT_WORLD_FRAME:
-            canon_c2w = t_col_to_upcan @ (UPRIGHT_WORLD_FLIP @ raw_c2w)
-        else:
-            canon_c2w = t_col_to_upcan @ raw_c2w
-
+        canon_c2w = refined_orbit_c2ws[idx]
+        telem_i = orbit_telems[idx]
         width_i, height_i = composited.size
-        fovx_i = float(cast(float, frame.get("camera_angle_x", shared_orbit_fovx)))
+        fovx_i = pre_fovxs[idx]
 
         cam_pos = canon_c2w[:3, 3]
         if cam_pos[2] > 0.30 and abs(cam_pos[0]) < 0.22:
@@ -726,12 +804,16 @@ def merge_orbit_and_dynamic_takes(
             if skin_sample is not None:
                 orbit_skin_samples.append(skin_sample)
 
-        # Orbit spatial metadata: preserve 100% of eyelids/canthi/brows/skin; only gently soften
-        # the tiny 5.2mm x 3.6mm central iris shift disk to floor weight 0.15!
+        # Orbit spatial metadata: eye-level views dominate facial pore supervision; steep
+        # overhead/low-angle views smoothly down-weight facial skin while keeping crown/chin 1.0.
         roi_meta: dict[str, object] = {
             "is_orbit": True,
             "take_index": 0,
-            "sample_weight": 1.0,
+            "sample_weight": telem_i.sample_weight,
+            "is_eye_level": telem_i.is_eye_level,
+            "orbit_azimuth_deg": telem_i.azimuth_deg,
+            "orbit_elevation_deg": telem_i.elevation_deg,
+            "orbit_face_skin_weight": telem_i.face_skin_weight,
         }
         iris_softboxes: list[list[float]] = []
         if cam_pos[2] > 0.04:
@@ -1297,6 +1379,9 @@ def merge_orbit_and_dynamic_takes(
         takes=take_ranges,
         outer_shell_splats=outer_splat_count,
         active_inner_faces=active_inner_face_count,
+        orbit_refined_6dof_views=orbit_summary.refined_views,
+        orbit_photometric_err_before=round(orbit_summary.mean_err_before, 6),
+        orbit_photometric_err_after=round(orbit_summary.mean_err_after, 6),
     )
     (out_dir / "merge_manifest.json").write_text(
         manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"
