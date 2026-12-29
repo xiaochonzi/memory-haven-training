@@ -49,16 +49,17 @@ ORBIT_IRIS_SOFT_FLOOR = 0.28
 # Run v5 pure-3DGS: strict 0.0 RGB supervision from low-res dynamic video onto static skin!
 # Dynamic frames supervise ONLY dynamic eye/mouth/oral/teeth ROIs + grown silhouette alpha.
 DYNAMIC_SKIN_BASE_WEIGHT = 0.0
-MAX_INNER_SPLATS = 115_000
-# Run v5: single-source skin appearance anchoring + SH2/SH3 blotch suppression + flat-surfel skin
+MAX_INNER_SPLATS = 125_000
+# Run v5.1: single-source skin appearance anchoring + SH1 parity on skin + surface_h-centered surfel
 LAMBDA_ANCHOR_DC = 0.12
 LAMBDA_ANCHOR_REST = 0.05
-LAMBDA_ANCHOR_OPACITY = 0.06
-LAMBDA_SKIN_SH_HIGH = 0.06
-LAMBDA_SURFEL_FLAT = 0.25
-SURFEL_SKIN_MAX_THICKNESS_M = 0.00035
-SURFEL_SKIN_OFFSET_TOL_M = 0.00065
-LAMBDA_ORBIT_EDGE = 0.15
+LAMBDA_ANCHOR_OPACITY = 0.08
+LAMBDA_SKIN_SH_HIGH = 0.45
+LAMBDA_SURFEL_FLAT = 0.22
+SURFEL_SKIN_MAX_THICKNESS_M = 0.00032
+SURFEL_SKIN_OFFSET_TOL_M = 0.00075
+LAMBDA_ORBIT_EDGE = 0.14
+LAMBDA_DYN_MOUTH_EDGE = 0.05
 LAMBDA_ALPHA = 0.40
 ALPHA_DYN_ELLIPSE_GROW = 1.25
 _COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -309,8 +310,9 @@ def _patch_sobel_grad_loss(
     pred_masked: torch.Tensor,
     gt_img: torch.Tensor,
     box_tuple,
+    weight_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """High-frequency Sobel gradient L1 loss preserving skin pores, lashes, brows, and lip borders."""
+    """High-frequency Sobel gradient L1 loss preserving skin pores, brows, and lip/teeth edges."""
     x0, y0, x1, y1 = box_tuple
     p_pred = pred_masked[:, y0:y1, x0:x1].unsqueeze(0)
     p_gt = gt_img[:, y0:y1, x0:x1].unsqueeze(0)
@@ -319,7 +321,13 @@ def _patch_sobel_grad_loss(
     gy_p = F.conv2d(p_pred, ky, padding=1, groups=3)
     gx_g = F.conv2d(p_gt, kx, padding=1, groups=3)
     gy_g = F.conv2d(p_gt, ky, padding=1, groups=3)
-    return (gx_p - gx_g).abs().mean() + (gy_p - gy_g).abs().mean()
+    diff = (gx_p - gx_g).abs() + (gy_p - gy_g).abs()
+    if weight_map is not None:
+        # Gate out softened iris/eyelid zones so orbit Sobel never sharpens downward-gaze lids
+        w_patch = (weight_map[:, y0:y1, x0:x1] > 0.85).to(diff.dtype).unsqueeze(0)
+        denom = (w_patch.sum() * 3.0).clamp_min(16.0)
+        return (diff * w_patch).sum() / denom
+    return diff.mean()
 
 
 def _patch_l1_ssim_loss(
@@ -414,9 +422,24 @@ def training(
             num_samples=len(dynamic_cams),
             replacement=True,
         )
+        orbit_weights = [
+            max(
+                0.2,
+                float(getattr(c, "roi_meta", {}).get("sample_weight", 1.0))
+                if isinstance(getattr(c, "roi_meta", None), dict)
+                else 1.0,
+            )
+            for c in orbit_cams
+        ]
+        orbit_sampler = WeightedRandomSampler(
+            weights=torch.as_tensor(orbit_weights, dtype=torch.double),
+            num_samples=len(orbit_cams),
+            replacement=True,
+        )
         print(
             f"[Sampler] Balanced + kinematic importance sampling enabled: {len(orbit_cams)} orbit "
-            f"views ({int(ORBIT_SAMPLE_PROBABILITY * 100)}%) + {len(dynamic_cams)} dynamic frames "
+            f"views ({int(ORBIT_SAMPLE_PROBABILITY * 100)}%, weight [{min(orbit_weights):.2f}, "
+            f"{max(orbit_weights):.2f}]) + {len(dynamic_cams)} dynamic frames "
             f"(weight range [{min(dyn_weights):.2f}, {max(dyn_weights):.2f}])"
         )
         orbit_vram_cached = _preload_orbit_cameras_to_gpu(orbit_cams)
@@ -427,7 +450,7 @@ def training(
             loader_orbit = DataLoader(
                 CameraDataset(orbit_cams),
                 batch_size=None,
-                shuffle=True,
+                sampler=orbit_sampler,
                 num_workers=4,
                 pin_memory=True,
                 persistent_workers=True,
@@ -519,7 +542,7 @@ def training(
         if use_balanced_sampling:
             if random.random() < ORBIT_SAMPLE_PROBABILITY:
                 if orbit_vram_cached:
-                    viewpoint_cam = random.choice(orbit_cams)
+                    viewpoint_cam = random.choices(orbit_cams, weights=orbit_weights, k=1)[0]
                 else:
                     try:
                         viewpoint_cam = next(iter_orbit)
@@ -617,8 +640,19 @@ def training(
                         ) * w_roi
                         roi_accum = term if roi_accum is None else (roi_accum + term)
                         if is_eye_orbit:
-                            e_term = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box) * w_roi
+                            e_term = (
+                                _patch_sobel_grad_loss(
+                                    pred_masked, gt_image, scaled_box, weight_map=weight_map
+                                )
+                                * w_roi
+                            )
                             edge_accum = e_term if edge_accum is None else (edge_accum + e_term)
+                        elif (
+                            key == "mouth_box"
+                            and float(roi_meta.get("lip_open_mm", 0.0) or 0.0) > 3.0
+                        ):
+                            m_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
+                            losses["mouth_edge"] = m_edge * LAMBDA_DYN_MOUTH_EDGE
                         roi_weight_total += w_roi
             if roi_accum is not None and roi_weight_total > 0.0:
                 losses["roi"] = roi_accum / max(1.0, roi_weight_total * 0.5)
@@ -633,10 +667,9 @@ def training(
                     F.relu(
                         (gaussians._xyz * gaussians.face_scaling[gaussians.binding])[
                             visibility_filter
-                        ]
+                        ].norm(dim=1)
                         - opt.threshold_xyz
                     )
-                    .norm(dim=1)
                     .mean()
                     * opt.lambda_xyz
                 )
@@ -693,9 +726,9 @@ def training(
             a_sum = a_w.sum().clamp_min(1.0)
             d_dc = (gaussians._features_dc - aux["anchor_dc"]).abs().mean(dim=(1, 2))
             d_rest = (gaussians._features_rest - aux["anchor_rest"]).abs().mean(dim=(1, 2))
-            d_op = F.relu(aux["anchor_op"] - gaussians.get_opacity.squeeze(1))
-            # Suppress noisy SH2/SH3 view-dependent exposure blotches on anchored skin while
-            # leaving SH0+SH1 diffuse skin shading and eyeball/cornea (anchor_w=0) full SH3 free!
+            # Symmetric opacity anchor prevents Run v5 opacity saturation (>25% pinned at 1.0)
+            d_op = (gaussians.get_opacity.squeeze(1) - aux["anchor_op"]).abs()
+            # Match P0 outer_shell SH1 parity on anchored skin while leaving eyeballs full SH3!
             if gaussians._features_rest.shape[1] > 3:
                 d_sh_high = gaussians._features_rest[:, 3:, :].pow(2).mean(dim=(1, 2))
             else:
@@ -707,12 +740,17 @@ def training(
                 + LAMBDA_SKIN_SH_HIGH * (a_w * d_sh_high).sum()
             ) / a_sum
 
-            # Flat-surfel skin manifold regularization: compress skin Gaussians into a crisp
-            # single-layer thin sheet hugging the FLAME surface instead of a multi-layer sponge.
+            # Flat-surfel skin manifold regularization centered around local P0 surface_h so
+            # jaw/cheek skin hugs the real P0 surface smoothly instead of stepping off outer_shell.
             if gaussians.binding is not None and gaussians.face_scaling is not None:
                 min_ws = gaussians.get_scaling.min(dim=1).values
                 sf_b = gaussians.face_scaling[gaussians.binding].squeeze(-1)
-                normal_off_m = (gaussians._xyz[:, 1] * sf_b).abs()
+                surf_h_all = getattr(gaussians, "face_surface_h", None)
+                if surf_h_all is not None and surf_h_all.numel() > int(gaussians.binding.max().item()):
+                    surf_h_b = surf_h_all[gaussians.binding]
+                else:
+                    surf_h_b = torch.zeros_like(sf_b)
+                normal_off_m = (gaussians._xyz[:, 1] * sf_b - surf_h_b).abs()
                 surfel_pen = F.relu(min_ws - SURFEL_SKIN_MAX_THICKNESS_M) + F.relu(
                     normal_off_m - SURFEL_SKIN_OFFSET_TOL_M
                 )

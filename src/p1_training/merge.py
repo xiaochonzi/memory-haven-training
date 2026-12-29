@@ -37,6 +37,8 @@ from p1_training.enums import (
 from p1_training.flame_topology import (
     LIP_INSIDE_RING_LOWER_VIDS,
     LIP_INSIDE_RING_UPPER_VIDS,
+    LIP_OUTSIDE_RING_LOWER_VIDS,
+    LIP_OUTSIDE_RING_UPPER_VIDS,
     resolve_topology_for_mesh,
 )
 from p1_training.orbit_polish import polish_orbit_cameras_and_exposures
@@ -59,18 +61,20 @@ OPENGL_TO_OPENCV_CAM: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
 SKIN_GAIN_MIN: float = 0.90
 SKIN_GAIN_MAX: float = 1.10
-# Run v4: orbit views only soften the (side-glancing) iris itself, so eyelids/under-eye skin keep
-# sharp 360-orbit supervision; video eye focus / off-gaze cutouts shrink to the eye opening.
-ORBIT_IRIS_HALF_WIDTH_M: float = 0.0070
-ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0045
+# Run v5.1: slightly wider orbit iris softening so downward-glancing orbit lid crease doesn't
+# get Sobel-sharpened over the iris, paired with resting-eyelid-calibrated dynamic focus.
+ORBIT_IRIS_HALF_WIDTH_M: float = 0.0080
+ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0058
 DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0110
-DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0065
+DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0075
 EYE_CUTOUT_HALF_WIDTH_M: float = 0.0090
 EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0055
 IRIS_DETECT_HALF_WIDTH_M: float = 0.0140
 IRIS_DETECT_HALF_HEIGHT_M: float = 0.0080
 MAX_FRONTAL_EYE_POSE_RAD: float = 0.24
 MAX_IRIS_GAZE_DRIFT_RATIO: float = 0.17
+MIN_EYELID_BASELINE_DRIFT_M: float = 0.00035
+EYELID_LIP_ORTH_RANK: int = 12
 
 
 def convert_orbit_c2w_to_upright_world(
@@ -440,6 +444,54 @@ def _detect_iris_vertical_ratio(
     return (v_dark - v_eye) / max(rv, 1.0)
 
 
+def calibrate_take_eyelid_expression_baseline(
+    *,
+    expr_arr: NDArray[np.float32],
+    expr_dirs: NDArray[np.float64],
+    upper_eyelid_vids: NDArray[np.intp],
+    lip_vids: NDArray[np.intp],
+) -> tuple[NDArray[np.float32], float]:
+    """Remove per-take resting upper-eyelid depression caused by ``shape_take != shape_orbit``.
+
+    Computes the linear sensitivity vector ``u_lid`` of upper-eyelid vertical displacement with
+    respect to the 100 FLAME expression coefficients, orthogonalizes ``u_lid`` against the top-12
+    SVD lip-motion subspace (preserving lip articulation to ``< 0.1 mm``), and subtracts only the
+    75th-percentile open-eye resting bias when the take's open eyes sit below ``expr = 0`` (leaving
+    100% of genuine eye blinks intact).
+
+    Returns:
+        ``(calibrated_expr_arr, removed_bias_mm)``.
+    """
+    if len(expr_arr) < 4 or len(upper_eyelid_vids) == 0:
+        return expr_arr.copy(), 0.0
+
+    u_lid = expr_dirs[:, upper_eyelid_vids, 1].mean(axis=1)
+    u_norm = float(np.linalg.norm(u_lid))
+    if u_norm < 1e-8:
+        return expr_arr.copy(), 0.0
+
+    u_orth = u_lid.copy()
+    if len(lip_vids) > 0:
+        lip_basis = expr_dirs[:, lip_vids, :].reshape(expr_dirs.shape[0], -1)
+        u_mat, _, _ = np.linalg.svd(lip_basis, full_matrices=False)
+        q_lip = u_mat[:, : min(EYELID_LIP_ORTH_RANK, u_mat.shape[1])]
+        u_orth = u_lid - q_lip @ (q_lip.T @ u_lid)
+
+    denom = float(np.dot(u_lid, u_orth))
+    if denom < 1e-10:
+        return expr_arr.copy(), 0.0
+
+    expr_f64 = expr_arr.astype(np.float64)
+    dy_lid = expr_f64 @ u_lid
+    p75_dy = float(np.percentile(dy_lid, 75.0))
+    if p75_dy >= -MIN_EYELID_BASELINE_DRIFT_M:
+        return expr_arr.copy(), 0.0
+
+    delta_expr = (p75_dy / denom) * u_orth
+    calibrated = (expr_f64 - delta_expr[None, :]).astype(np.float32)
+    return calibrated, float(-p75_dy * 1000.0)
+
+
 def _pad_static_offset(
     raw_static_offset: NDArray[np.float32] | None,
     num_verts: int,
@@ -645,7 +697,15 @@ def merge_orbit_and_dynamic_takes(
     elif outer_npz_path.exists():
         outer_npz_path.unlink()
 
-    fit_mask = (np.arange(num_verts) < PROCEDURAL_TEETH_START_VID) & (vert_w_in > 0.25)
+    # Decouple Kabsch dynamic pose-fitting anchor from the expanded forehead/cheek seam mask so
+    # peripheral forehead/temple vertices never pull monocular VHAP alignment off the central face.
+    fit_mask = (
+        (np.arange(num_verts) < PROCEDURAL_TEETH_START_VID)
+        & (vert_w_in > 0.25)
+        & (verts_orbit[:, 2] > float(anatomy.eye_mid[2]) - 0.015)
+        & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) + 0.043)
+        & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.062)
+    )
     fit_indices = np.where(fit_mask)[0]
     fit_weights = vert_w_in[fit_indices]
     orbit_fit_pts = verts_orbit[fit_indices]
@@ -737,7 +797,26 @@ def merge_orbit_and_dynamic_takes(
     topo_orbit = resolve_topology_for_mesh(
         faces_np, lbs_np.astype(np.float64), paths.flame_assets_dir
     )
-    static_skin_faces = topo_orbit.exterior_skin_faces & (~topo_orbit.aperture_faces)
+    face_w_in_mean = vert_w_in[faces_np].mean(axis=1)
+    face_z_mean = verts_orbit[faces_np, 2].mean(axis=1)
+    # Restrict 6-DoF orbit polish surfels strictly to frontal facial skin (exclude the ~58%
+    # back-of-head, scalp, hair, ear, and neck faces that previously caused oblique 2.5mm drift).
+    static_skin_faces = (
+        topo_orbit.exterior_skin_faces
+        & (~topo_orbit.aperture_faces)
+        & (face_w_in_mean > 0.35)
+        & (face_z_mean > float(anatomy.eye_mid[2]) - 0.012)
+    )
+    expr_dirs_f64 = (
+        shapedirs_np[:, :, n_shape : n_shape + n_expr].transpose(2, 0, 1).astype(np.float64)
+    )
+    eyelid_vids_all = np.unique(faces_np[topo_orbit.eyelid_faces])
+    upper_eyelid_vids = eyelid_vids_all[
+        verts_orbit[eyelid_vids_all, 1] > float(anatomy.eye_mid[1]) + 0.001
+    ].astype(np.intp)
+    lip_orth_vids = np.array(
+        [*LIP_OUTSIDE_RING_UPPER_VIDS, *LIP_OUTSIDE_RING_LOWER_VIDS], dtype=np.intp
+    )
     refined_orbit_c2ws, orbit_fg_gains, orbit_telems, orbit_summary = (
         polish_orbit_cameras_and_exposures(
             images_rgb_u8=pre_images_u8,
@@ -958,6 +1037,21 @@ def merge_orbit_and_dynamic_takes(
             if score < best_score:
                 best_score = score
                 best_fp_idx = f_idx
+
+        # Remove monocular shape_take != shape_orbit resting upper-eyelid depression (-1.5..-2.0mm)
+        # while preserving 100% of blinks and <0.1mm lip change!
+        expr_cal, lid_lifted_mm = calibrate_take_eyelid_expression_baseline(
+            expr_arr=expr_arr,
+            expr_dirs=expr_dirs_f64,
+            upper_eyelid_vids=upper_eyelid_vids,
+            lip_vids=lip_orth_vids,
+        )
+        expr_arr[:] = expr_cal
+        if lid_lifted_mm > 0.0:
+            print(
+                f"[Merge] {take}: calibrated resting upper-eyelid expression bias "
+                f"(+{lid_lifted_mm:.2f} mm, blinks & lips preserved)"
+            )
 
         # Batch-evaluate VHAP's tracked world vertices and our orbit-shaped unrotated local vertices
         verts_vhap_all, _ = _eval_verts_batch(

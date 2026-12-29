@@ -10,6 +10,7 @@ from scipy.spatial.transform import Rotation
 
 from p1_training.merge import (
     align_dynamic_frame_ray_depth_rigid,
+    calibrate_take_eyelid_expression_baseline,
     composite_over_white,
     compute_umeyama_similarity,
     convert_orbit_c2w_to_upright_world,
@@ -225,3 +226,36 @@ def test_align_dynamic_frame_ray_depth_rigid_preserves_exact_2d_projection() -> 
     r_kab, t_kab = solve_rigid_kabsch(v_orbit_local, v_orbit_posed, weights=fit_w)
     assert abs(float(np.linalg.det(r_kab)) - 1.0) < 1e-10
     assert np.isfinite(t_kab).all()
+
+
+def test_calibrate_take_eyelid_expression_baseline_lifts_resting_droop_preserving_blinks() -> None:
+    """Eyelid expression calibration removes constant droop while keeping blinks & lips intact."""
+    rng = np.random.default_rng(7)
+    n_expr, n_verts, n_frames = 100, 40, 60
+    expr_dirs = rng.normal(0.0, 0.00005, size=(n_expr, n_verts, 3))
+    upper_el = np.arange(0, 8, dtype=np.intp)
+    lip_vids = np.arange(8, 20, dtype=np.intp)
+    expr_dirs[4, upper_el, 1] = 0.0020
+    expr_dirs[4, lip_vids, :] = 0.0
+    expr_dirs[0, upper_el, :] = 0.0
+    expr_dirs[0, lip_vids, 1] = 0.0030
+    expr_dirs[1:4, lip_vids, :] = rng.normal(0.0, 0.0015, size=(3, len(lip_vids), 3))
+
+    expr_arr = np.zeros((n_frames, n_expr), dtype=np.float32)
+    expr_arr[:, 4] = -1.0
+    expr_arr[:6, 4] = -2.0
+    expr_arr[:, 0] = np.linspace(-1.0, 1.0, n_frames, dtype=np.float32)
+
+    cal, lifted_mm = calibrate_take_eyelid_expression_baseline(
+        expr_arr=expr_arr,
+        expr_dirs=expr_dirs,
+        upper_eyelid_vids=upper_el,
+        lip_vids=lip_vids,
+    )
+    assert lifted_mm > 1.5
+    u_lid = expr_dirs[:, upper_el, 1].mean(axis=1)
+    dy_after = (cal.astype(np.float64) @ u_lid) * 1000.0
+    assert abs(float(np.percentile(dy_after, 75.0))) < 1e-3
+    assert float(np.mean(dy_after[:6])) < -1.5
+    lip_diff = np.tensordot(cal - expr_arr, expr_dirs[:, lip_vids, :], axes=1)
+    assert float(np.max(np.abs(lip_diff))) * 1000.0 < 0.05

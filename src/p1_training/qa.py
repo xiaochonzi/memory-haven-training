@@ -21,7 +21,13 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 from pydantic import BaseModel, Field
-from scipy.ndimage import binary_dilation, binary_erosion, gaussian_filter
+from scipy.ndimage import (
+    binary_dilation,
+    binary_erosion,
+    binary_fill_holes,
+    gaussian_filter,
+    maximum_filter,
+)
 
 from p1_training.enums import FlameTopologyConst
 from p1_training.export_web import eval_frontal_sh3_rgb
@@ -31,7 +37,9 @@ from p1_training.web_codec import GaussianAvatarArrays, decode_gv_avatar_bytes
 QA_CANVAS_PX: int = 900
 QA_HALF_EXTENT_M: float = 0.135
 QA_VERTICAL_OFFSET_M: float = 0.02
-QA_FRONT_DEPTH_WINDOW_M: float = 0.006
+QA_FRONT_DEPTH_WINDOW_M: float = 0.0080
+QA_ZBUF_DILATE_PX: int = 5
+QA_FRONT_Z_MIN_OFFSET_M: float = 0.045
 QA_BLUR_SIGMA_PX: float = 2.5
 QA_MIN_COVERAGE: float = 0.02
 QA_SEAM_RING_PX: int = 8
@@ -218,19 +226,21 @@ def run_avatar_qa(
     x_hi = face_center[0] + QA_HALF_EXTENT_M
     y_lo = face_center[1] - QA_VERTICAL_OFFSET_M - QA_HALF_EXTENT_M
     y_hi = face_center[1] - QA_VERTICAL_OFFSET_M + QA_HALF_EXTENT_M
-    front_all = np.ones(avatar.count, dtype=np.bool_)
+    front_all = pos[:, 2] >= (float(face_center[2]) - QA_FRONT_Z_MIN_OFFSET_M)
 
     def accumulate(
         mask: NDArray[np.bool_],
         positions: NDArray[np.float64] = pos,
         colors: NDArray[np.float64] = rgb,
         alphas: NDArray[np.float64] = op,
-    ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+        shared_z_map: NDArray[np.float64] | None = None,
+    ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
         ok_c = (
             (positions[:, 0] >= x_lo)
             & (positions[:, 0] < x_hi)
             & (positions[:, 1] >= y_lo)
             & (positions[:, 1] < y_hi)
+            & (positions[:, 2] >= (float(face_center[2]) - QA_FRONT_Z_MIN_OFFSET_M))
         )
         uu = ((positions[:, 0] - face_center[0]) / QA_HALF_EXTENT_M * 0.5 + 0.5) * res
         vv = (
@@ -238,10 +248,14 @@ def run_avatar_qa(
             - (positions[:, 1] - (face_center[1] - QA_VERTICAL_OFFSET_M)) / QA_HALF_EXTENT_M * 0.5
         ) * res
         px = vv.astype(np.int64).clip(0, res - 1) * res + uu.astype(np.int64).clip(0, res - 1)
-        zz = np.full(res * res, -np.inf)
         sel0 = ok_c & mask
-        np.maximum.at(zz, px[sel0], positions[sel0, 2])
-        sel = sel0 & (positions[:, 2] > zz[px] - QA_FRONT_DEPTH_WINDOW_M)
+        if shared_z_map is not None:
+            zz_dilated = shared_z_map
+        else:
+            zz = np.full(res * res, -np.inf)
+            np.maximum.at(zz, px[sel0], positions[sel0, 2])
+            zz_dilated = maximum_filter(zz.reshape(res, res), size=QA_ZBUF_DILATE_PX).reshape(-1)
+        sel = sel0 & (positions[:, 2] > zz_dilated[px] - QA_FRONT_DEPTH_WINDOW_M)
         w = np.zeros(res * res)
         acc = np.zeros((res * res, 3))
         np.add.at(w, px[sel], alphas[sel])
@@ -251,15 +265,16 @@ def run_avatar_qa(
             [gaussian_filter(acc[:, k].reshape(res, res), QA_BLUR_SIGMA_PX) for k in range(3)],
             axis=-1,
         )
-        return w_img, c_img
+        return w_img, c_img, zz_dilated
 
-    w_in, c_in = accumulate(front_all & ~outer)
-    w_out, c_out = accumulate(front_all & outer)
+    _, _, shared_z = accumulate(front_all)
+    w_in, c_in, _ = accumulate(front_all & ~outer, shared_z_map=shared_z)
+    w_out, c_out, _ = accumulate(front_all & outer, shared_z_map=shared_z)
     w_all = w_in + w_out
     col_in = c_in / np.maximum(w_in, 1e-6)[..., None]
     col_out = c_out / np.maximum(w_out, 1e-6)[..., None]
 
-    inner_mask = w_in > 0.5 * w_out
+    inner_mask = binary_fill_holes(w_in > 0.5 * w_out)
     ring_in = inner_mask & ~binary_erosion(inner_mask, iterations=QA_SEAM_RING_PX)
     ring_out = (
         binary_dilation(inner_mask, iterations=QA_SEAM_RING_PX) & ~inner_mask & (w_all > 0.02)
@@ -285,7 +300,7 @@ def run_avatar_qa(
         cloud = parse_p0_ply_to_upright(reference_ply)
         p0_pos = cloud.positions_up.astype(np.float64)
         p0_rgb = eval_frontal_sh3_rgb(p0_pos, cloud.dc, cloud.sh_rest_cm)
-        w_ref, c_ref = accumulate(
+        w_ref, c_ref, _ = accumulate(
             np.ones(len(p0_pos), dtype=np.bool_),
             positions=p0_pos,
             colors=p0_rgb,

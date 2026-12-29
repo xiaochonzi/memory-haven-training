@@ -75,31 +75,43 @@ SUBGRID_BARY_OFFSETS: tuple[tuple[float, float], ...] = (
     (-0.18, 0.14),
     (0.18, 0.14),
 )
-TEETH_STARTER_WORLD_SCALE_M: float = 0.00105
+TEETH_SUBGRID_BARY_OFFSETS: tuple[tuple[float, float], ...] = (
+    (-0.22, -0.18),
+    (0.00, -0.18),
+    (0.22, -0.18),
+    (-0.22, 0.00),
+    (0.00, 0.00),
+    (0.22, 0.00),
+    (-0.22, 0.18),
+    (0.00, 0.18),
+    (0.22, 0.18),
+)
+TEETH_STARTER_WORLD_SCALE_M: float = 0.00068
 TEETH_STARTER_OPACITY: float = 0.240
-MUCOSA_STARTER_WORLD_SCALE_M: float = 0.00125
+MUCOSA_STARTER_WORLD_SCALE_M: float = 0.00110
 MUCOSA_STARTER_OPACITY: float = 0.220
 SCLERA_STARTER_WORLD_SCALE_M: float = 0.00085
 SCLERA_STARTER_OPACITY: float = 0.300
 FALLBACK_SEED_WORLD_SCALE_M: float = 0.00090
 FALLBACK_SEED_OPACITY: float = 0.008
 
-# Run v4 single-source skin: inner/outer partition transition width and appearance anchoring
-INNER_FACE_ELLIPSE_FADE_M: float = 0.024
-INNER_FACE_CHIN_FADE_M: float = 0.020
-CHIN_CUT_BELOW_JAW_M: float = 0.014
-CHIN_Y_CUT_EXTRA_M: float = 0.010
+# Run v5.1 single-source skin: safe forehead/cheek/chin boundaries & outlier-clean surface_h
+INNER_FACE_ELLIPSE_FADE_M: float = 0.034
+INNER_FACE_CHIN_FADE_M: float = 0.016
+CHIN_CUT_BELOW_JAW_M: float = 0.004
+CHIN_Y_CUT_EXTRA_M: float = 0.004
 ANCHOR_WEIGHT_SKIN: float = 1.0
-ANCHOR_WEIGHT_LIP_PARTING: float = 0.5
+ANCHOR_WEIGHT_EYELID: float = 0.15
+ANCHOR_WEIGHT_LIP_PARTING: float = 0.15
 ANCHOR_WEIGHT_EYEBALL: float = 0.0
 FACE_CORE_W_START: float = 0.60
 FACE_CORE_W_WIDTH: float = 0.35
 SURFACE_MIN_OPACITY: float = 0.20
 SURFACE_MIN_SPLATS_PER_FACE: int = 4
-SURFACE_PERCENTILE: float = 85.0
+SURFACE_PERCENTILE: float = 65.0
 SURFACE_SMOOTH_ITERS: int = 2
-SURFACE_OFFSET_MIN_M: float = -0.012
-SURFACE_OFFSET_MAX_M: float = 0.004
+SURFACE_OFFSET_MIN_M: float = -0.008
+SURFACE_OFFSET_MAX_M: float = 0.0025
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +184,12 @@ class OuterShellBundle:
         default_factory=lambda: np.zeros((0,), dtype=np.float32)
     )
     learnable_face_mask: NDArray[np.bool_] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.bool_)
+    )
+    face_surface_h: NDArray[np.float32] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.float32)
+    )
+    oral_cavity_face_mask: NDArray[np.bool_] = field(
         default_factory=lambda: np.zeros((0,), dtype=np.bool_)
     )
 
@@ -441,7 +459,7 @@ def derive_inner_face_anatomy(
         else float(eye_mid[1] - 0.115)
     )
 
-    brow_top_y = float(eye_mid[1] + 0.34 * interoc)
+    brow_top_y = float(eye_mid[1] + 0.62 * interoc)
     chin_cut_y = chin_bottom_y - CHIN_CUT_BELOW_JAW_M
     face_center = np.array(
         [
@@ -453,7 +471,7 @@ def derive_inner_face_anatomy(
     )
     radii = np.array(
         [
-            0.85 * interoc,
+            0.90 * interoc,
             0.5 * (brow_top_y - chin_cut_y) + 0.002,
             2.15 * abs(nose_tip_z - float(eye_mid[2])) + 0.026,
         ],
@@ -469,7 +487,7 @@ def derive_inner_face_anatomy(
         neck_pivot_world=neck_pivot_world,
         face_center=face_center,
         radii=radii,
-        z_cut=float(eye_mid[2] - 0.034),
+        z_cut=float(eye_mid[2] - 0.030),
         y_cut=chin_cut_y - CHIN_Y_CUT_EXTRA_M,
     )
 
@@ -481,8 +499,8 @@ def evaluate_inner_face_weight(
     """Evaluate smooth C1 super-ellipsoid inner-face weight ``w_in in [0, 1]`` at 3D points."""
     rel = np.abs((points_up - anatomy.face_center[None, :]) / anatomy.radii[None, :])
     super_norm = np.power(
-        np.power(rel[:, 0], 2.8) + np.power(rel[:, 1], 2.8) + np.power(rel[:, 2], 2.2),
-        1.0 / 2.8,
+        np.power(rel[:, 0], 2.4) + np.power(rel[:, 1], 2.4) + np.power(rel[:, 2], 2.2),
+        1.0 / 2.4,
     )
     mean_r = float(anatomy.radii.mean())
     edist = (super_norm - 1.0) * mean_r
@@ -542,10 +560,13 @@ def refine_flame_static_offset_to_p0_surface(
     )
     em = anat.eye_mid
 
+    p0_rgb = np.clip(0.5 + SH0_C0 * cloud.dc.astype(np.float64), 0.0, 1.0)
+    p0_luma = 0.299 * p0_rgb[:, 0] + 0.587 * p0_rgb[:, 1] + 0.114 * p0_rgb[:, 2]
     p0_mask = (
         (cloud.opacities >= 0.08)
         & (cloud.scales_up.max(axis=1) <= 0.0075)
-        & (cloud.positions_up[:, 2] > em[2] - 0.025)
+        & (cloud.positions_up[:, 2] > em[2] - 0.035)
+        & ((cloud.positions_up[:, 1] <= em[1] + 0.038) | (p0_luma > 0.35))
     )
     if int(np.sum(p0_mask)) < 128:
         return v_cur.astype(np.float32), s_full[None, :, :].astype(np.float32)
@@ -593,7 +614,7 @@ def refine_flame_static_offset_to_p0_surface(
 
     w_pin = np.zeros(n_base, dtype=np.float64)
     w_pin[eye_w >= 0.12] = 120.0
-    w_pin[(v_world[:, 2] < em[2] - 0.032) | (v_world[:, 1] < anat.chin_bottom_y - 0.018)] = 20.0
+    w_pin[(v_world[:, 2] < em[2] - 0.038) | (v_world[:, 1] < anat.chin_bottom_y - 0.018)] = 20.0
 
     in_oral_bag = (
         (np.abs(v_world[:, 0] - em[0]) < 0.032)
@@ -606,10 +627,10 @@ def refine_flame_static_offset_to_p0_surface(
         & (~in_oral_bag)
         & (d_le > 0.013)
         & (d_re > 0.013)
-        & (v_world[:, 1] < em[1] + 0.043)
+        & (v_world[:, 1] < em[1] + 0.056)
         & (v_world[:, 1] > anat.chin_bottom_y - 0.004)
         & (np.abs(v_world[:, 0] - em[0]) < 0.068)
-        & (v_world[:, 2] > em[2] - 0.018)
+        & (v_world[:, 2] > em[2] - 0.028)
     )
 
     w_data = np.zeros(n_base, dtype=np.float64)
@@ -829,7 +850,11 @@ def estimate_local_p0_surface_offset(
     n_faces = int(faces.shape[0])
     surf: NDArray[np.float64] = np.zeros(n_faces, dtype=np.float64)
     support: NDArray[np.float64] = np.zeros(n_faces, dtype=np.float64)
-    opaque = opacities >= SURFACE_MIN_OPACITY
+    opaque = (
+        (opacities >= SURFACE_MIN_OPACITY)
+        & (normal_offsets >= SURFACE_OFFSET_MIN_M)
+        & (normal_offsets <= SURFACE_OFFSET_MAX_M)
+    )
     fids = nearest_fid[opaque]
     offs = normal_offsets[opaque]
     order = np.argsort(fids, kind="stable")
@@ -1003,7 +1028,7 @@ def build_outer_shell_bundle(
             eb_tree = cKDTree(f_centers[front_eyeball_fids])
             dist_eb, nn_eb = eb_tree.query(pos_f64[near_eye_pts])
             eye_idx_all = np.where(near_eye_pts)[0]
-            choose_eb = (dist_eb + 0.00025) < dist_skin[near_eye_pts]
+            choose_eb = dist_eb < dist_skin[near_eye_pts]
             if np.any(choose_eb):
                 nearest_fid[eye_idx_all[choose_eb]] = front_eyeball_fids[nn_eb[choose_eb]]
 
@@ -1149,9 +1174,11 @@ def build_outer_shell_bundle(
     in_dc_p0 = cloud.dc[keep_in].copy()
     in_sh_rest_p0 = cloud.sh_rest_cm[keep_in].copy()
 
-    # Run v4 appearance anchoring: P0-derived face skin keeps the sharp orbit appearance (single
-    # skin source); lip-parting splats are half-anchored; eyeball-bound splats stay fully learnable.
+    # Run v5.1 appearance anchoring: static cheek/forehead/nose skin keeps sharp P0 orbit tone;
+    # eyelids and lip-parting zone get light 0.15 anchoring so dynamic straight-gaze eyelids and
+    # clean open-mouth lip borders adapt freely without locking P0 droop or closed-lip shadows.
     anchor_p0 = np.full(int(np.count_nonzero(keep_in)), ANCHOR_WEIGHT_SKIN, dtype=np.float32)
+    anchor_p0[topo.eyelid_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYELID
     anchor_p0[lip_parting_zone[keep_in]] = ANCHOR_WEIGHT_LIP_PARTING
     anchor_p0[topo.eyeball_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYEBALL
     anchor_list: list[NDArray[np.float32]] = [anchor_p0]
@@ -1169,6 +1196,7 @@ def build_outer_shell_bundle(
         world_scale_m: float,
         opacity_val: float,
         rgb_tone: NDArray[np.float32],
+        offsets: tuple[tuple[float, float], ...] = SUBGRID_BARY_OFFSETS,
     ) -> None:
         if len(target_fids) == 0:
             return
@@ -1178,7 +1206,7 @@ def build_outer_shell_bundle(
         sc_local = np.repeat((np.float32(world_scale_m) / sf_f)[:, None], 3, axis=1).astype(
             np.float32
         )
-        for ox, oz in SUBGRID_BARY_OFFSETS:
+        for ox, oz in offsets:
             bary = np.broadcast_to(np.array([ox, 0.0, oz], dtype=np.float32), (n_f, 3)).copy()
             rot_id = np.broadcast_to(
                 np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_f, 4)
@@ -1192,13 +1220,14 @@ def build_outer_shell_bundle(
             seed_bind_list.append(target_fids.copy())
             anchor_list.append(np.zeros(n_f, dtype=np.float32))
 
-    # Soft learnable starters on labial upper & lower teeth (learned end-to-end from video!)
+    # Fine 3x3 learnable starters on labial upper & lower teeth (resolves individual incisors!)
     labial_teeth_fids = np.where(topo.teeth_labial_faces & active_face_mask)[0].astype(np.int32)
     _append_subgrid_starters(
         labial_teeth_fids,
         world_scale_m=TEETH_STARTER_WORLD_SCALE_M,
         opacity_val=TEETH_STARTER_OPACITY,
         rgb_tone=np.array([0.66, 0.60, 0.54], dtype=np.float32),
+        offsets=TEETH_SUBGRID_BARY_OFFSETS,
     )
 
     # Soft learnable starters on inner-lip & oral cavity mucosa
@@ -1261,6 +1290,7 @@ def build_outer_shell_bundle(
     learnable_face_mask = (
         topo.eyeball_faces | topo.inner_mouth_faces | topo.teeth_faces | topo.aperture_faces
     ).astype(np.bool_)
+    oral_cavity_face_mask = (topo.inner_mouth_faces | topo.teeth_faces).astype(np.bool_)
 
     return OuterShellBundle(
         outer_pos_up=kept_pos,
@@ -1294,6 +1324,8 @@ def build_outer_shell_bundle(
         orbit_eyes_pose=eyes_pose_0,
         inner_anchor_weight=np.concatenate(anchor_list, axis=0).astype(np.float32),
         learnable_face_mask=learnable_face_mask,
+        face_surface_h=surface_h.astype(np.float32),
+        oral_cavity_face_mask=oral_cavity_face_mask,
     )
 
 
@@ -1333,6 +1365,8 @@ def save_outer_shell_npz(bundle: OuterShellBundle, output_path: Path) -> None:
         orbit_eyes_pose=bundle.orbit_eyes_pose,
         inner_anchor_weight=bundle.inner_anchor_weight,
         learnable_face_mask=bundle.learnable_face_mask,
+        face_surface_h=bundle.face_surface_h,
+        oral_cavity_face_mask=bundle.oral_cavity_face_mask,
     )
 
 
@@ -1420,5 +1454,15 @@ def load_outer_shell_npz(npz_path: Path) -> OuterShellBundle:
                 np.asarray(data["learnable_face_mask"], dtype=np.bool_)
                 if "learnable_face_mask" in data
                 else np.zeros((0,), dtype=np.bool_)
+            ),
+            face_surface_h=(
+                np.asarray(data["face_surface_h"], dtype=np.float32)
+                if "face_surface_h" in data
+                else np.zeros((base_nf,), dtype=np.float32)
+            ),
+            oral_cavity_face_mask=(
+                np.asarray(data["oral_cavity_face_mask"], dtype=np.bool_)
+                if "oral_cavity_face_mask" in data
+                else np.zeros((base_nf,), dtype=np.bool_)
             ),
         )

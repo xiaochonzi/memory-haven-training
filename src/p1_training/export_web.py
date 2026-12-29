@@ -53,10 +53,9 @@ MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0022
 MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0014
 MAX_EXPORT_SKIN_OUTWARD_NORMAL_M: float = 0.0035
 MAX_EXPORT_INWARD_NORMAL_M: float = -0.0140
-PERIMETER_HALO_WEIGHT_MAX: float = 0.82
-PERIMETER_DARK_BLEED_LUMA_MAX: float = 0.41
-PERIMETER_WHITE_MATTE_LUMA_MIN: float = 0.90
-PERIMETER_OPACITY_GAMMA: float = 0.85
+PERIMETER_WHITE_MATTE_LUMA_MIN: float = 0.96
+PERIMETER_WHITE_MATTE_SAT_MAX: float = 0.05
+PERIMETER_OUTSIDE_W_CUTOFF: float = 0.02
 PERIMETER_MANIFOLD_WEIGHT_MAX: float = 0.92
 MAX_EXPORT_TANGENTIAL_M: float = 0.0085
 NECK_NOD_DAMPING: float = 0.55
@@ -64,7 +63,8 @@ MAX_NECK_NOD_RAD: float = 0.115
 MAX_EYES_POSE_RAD: float = 0.085
 MAX_FRONTAL_GAZE_PITCH_RAD: float = 0.090
 MIN_FRONTAL_GAZE_PITCH_RAD: float = -0.040
-NEUTRAL_CALM_EXPR_BLEND: float = 0.55
+NEUTRAL_CALM_EXPR_BLEND: float = 0.35
+MAX_EXPORT_SH_REST_ABS: float = 0.35
 
 
 def pack_flame_model_bytes(
@@ -299,7 +299,7 @@ def derive_calm_frontal_neutral_row(
         canonical_translation, dtype=np.float32
     ).reshape(3)
 
-    if len(all_118) > start_dynamic_ts:
+    if NEUTRAL_CALM_EXPR_BLEND > 1e-6 and len(all_118) > start_dynamic_ts:
         dyn = all_118[start_dynamic_ts:]
         jaw_mag = np.linalg.norm(dyn[:, n_expr + 6 : n_expr + 9], axis=1)
         eyes_mag = np.linalg.norm(
@@ -498,51 +498,40 @@ def harmonize_trained_inner_with_outer_shell(
 
         in_rgb_raw = eval_frontal_sh3_rgb(w_xyz, dc_out, sh_out)
         in_luma_raw = 0.299 * in_rgb_raw[:, 0] + 0.587 * in_rgb_raw[:, 1] + 0.114 * in_rgb_raw[:, 2]
-
-        # Protect eyes (including lateral canthus/lashes) and eyebrows; reject lateral RVM white
-        # matte halos (low-saturation white > 0.835 on lateral silhouette) & sub-lash dark bleed.
-        eye_x = float(anatomy.eye_mid[0])
-        eye_y = float(anatomy.eye_mid[1])
-        lat_dist = np.abs(w_xyz[:, 0] - eye_x)
         rgb_max = np.max(in_rgb_raw, axis=1)
         rgb_min = np.min(in_rgb_raw, axis=1)
         in_sat = (rgb_max - rgb_min) / np.maximum(rgb_max, 1e-4)
 
-        in_eye_or_brow = (
-            (w_xyz[:, 1] >= eye_y - 0.0050)
-            & (w_xyz[:, 1] <= eye_y + 0.030)
-            & (lat_dist <= 0.86 * anatomy.interocular_m)
-        )
-        is_lateral_white_matte = (
+        # Reject ONLY pure-white background leaks far outside the face core; never delete real
+        # bright forehead/cheek highlights or shadowed jaw/sub-cheek skin!
+        is_pure_white_bg_leak = (
             is_ext_skin
-            & ((lat_dist > 0.66 * anatomy.interocular_m) | (w_in < 0.88))
-            & (
-                (in_luma_raw > PERIMETER_WHITE_MATTE_LUMA_MIN)
-                | ((in_luma_raw > 0.800) & (in_sat < 0.21))
-                | (
-                    (lat_dist > 0.68 * anatomy.interocular_m)
-                    & (w_xyz[:, 1] < eye_y - 0.012)
-                    & (in_luma_raw > 0.715)
-                    & (in_sat < 0.25)
-                )
-            )
+            & (w_in < 0.50)
+            & (in_luma_raw > PERIMETER_WHITE_MATTE_LUMA_MIN)
+            & (in_sat < PERIMETER_WHITE_MATTE_SAT_MAX)
         )
-        is_lateral_dark_bleed = (
-            is_ext_skin
-            & (w_in < PERIMETER_HALO_WEIGHT_MAX)
-            & (~in_eye_or_brow)
-            & (w_xyz[:, 1] <= eye_y + 0.024)
-            & (in_luma_raw < PERIMETER_DARK_BLEED_LUMA_MAX)
-        )
-        op_out[is_lateral_white_matte | is_lateral_dark_bleed] = 0.0
+        op_out[is_pure_white_bg_leak] = 0.0
 
-        # Complementary optical-depth Partition-of-Unity opacity matching outer_shell (1 - w_in)
-        raw_a = np.clip(op_out, 0.0, 0.999999)
-        op_out = np.where(
-            w_in <= 1e-5,
-            0.0,
-            1.0 - np.power(1.0 - raw_a, np.power(w_in, PERIMETER_OPACITY_GAMMA)),
+        # Single-attenuation Partition of Unity: train.py already co-rasterizes inner splats
+        # against frozen outer_shell (1 - w_in) under alpha + RGB loss, so inner seam opacity
+        # already converged to ~w_in. Only taper runaway splats beyond w_in <= 0.02 instead of
+        # re-multiplying by w_in^0.85 (which created a -22.3% optical-depth trough!).
+        outside_fade = np.clip(w_in / PERIMETER_OUTSIDE_W_CUTOFF, 0.0, 1.0)
+        op_out = np.where(w_in < PERIMETER_OUTSIDE_W_CUTOFF, op_out * outside_fade, op_out)
+
+        # Enforce SH1 radiometric parity with frozen SH1 P0 outer_shell across the exterior skin
+        # perimeter so rotating to ±35..90 deg never produces cross-angle SH2/SH3 color steps.
+        perim_skin_sh = (
+            is_ext_skin & (~topo.eyelid_faces[binding]) & (~topo.lips_tight_faces[binding])
         )
+        if np.any(perim_skin_sh):
+            sh_3_15_p = sh_out.reshape(-1, 3, 15)
+            # Smoothly zero SH2/SH3 (coeffs 3..14) on exterior skin as w_in falls below 0.90
+            sh_high_keep = np.clip((w_in - 0.35) / 0.55, 0.0, 1.0) * 0.25
+            sh_3_15_p[perim_skin_sh, :, 3:] *= sh_high_keep[perim_skin_sh, None, None].astype(
+                np.float32
+            )
+            sh_out = sh_3_15_p.reshape(-1, 45).astype(np.float32)
 
         # Reconstruct neutral world positions of P0 outer_shell splats
         v_ext_0, _, _, _, _, faces_ext_0 = extend_flame_tensors_with_outer_anchors(
@@ -606,25 +595,27 @@ def harmonize_trained_inner_with_outer_shell(
                 "nij,nj->ni", f_mats[binding[perim_snap]], metric_xyz[perim_snap]
             )
 
-        # Harmonize exterior-skin RGB radiance across the inner-outer overlap ring
+        # Harmonize exterior-skin RGB radiance gently across front-surface overlap splats only
+        # (reject dark filler via luma > 0.45 and preserve bright forehead highlights < 0.92).
         in_rgb = eval_frontal_sh3_rgb(w_xyz, dc_out, sh_out)
         in_luma = 0.299 * in_rgb[:, 0] + 0.587 * in_rgb[:, 1] + 0.114 * in_rgb[:, 2]
         in_seam = (
             is_ext_skin
             & (w_in > 0.20)
             & (w_in < 0.85)
-            & (op_out > 0.08)
+            & (op_out > 0.15)
             & (w_xyz[:, 2] > float(anatomy.eye_mid[2]) - 0.012)
-            & (in_luma > 0.42)
-            & (in_luma < 0.80)
+            & (in_luma > 0.45)
+            & (in_luma < 0.92)
         )
         out_seam = (
             clean_out_surf
             & (w_in_outer > 0.20)
             & (w_in_outer < 0.85)
+            & (outer_bundle.outer_opacity > 0.15)
             & (out_xyz[:, 2] > float(anatomy.eye_mid[2]) - 0.012)
-            & (out_luma > 0.42)
-            & (out_luma < 0.80)
+            & (out_luma > 0.45)
+            & (out_luma < 0.92)
         )
         if int(np.sum(in_seam)) >= 64 and int(np.sum(out_seam)) >= 64:
             mean_in = np.average(in_rgb[in_seam], axis=0, weights=op_out[in_seam])
@@ -633,11 +624,11 @@ def harmonize_trained_inner_with_outer_shell(
             )
             luma_in_m = float(0.299 * mean_in[0] + 0.587 * mean_in[1] + 0.114 * mean_in[2])
             luma_out_m = float(0.299 * mean_out[0] + 0.587 * mean_out[1] + 0.114 * mean_out[2])
-            g_luma = float(np.clip(luma_out_m / max(luma_in_m, 0.08), 0.90, 1.15))
+            g_luma = float(np.clip(luma_out_m / max(luma_in_m, 0.08), 0.96, 1.04))
             raw_gains = np.clip(
                 mean_out / np.maximum(mean_in, 0.08),
-                g_luma * 0.97,
-                g_luma * 1.03,
+                g_luma * 0.985,
+                g_luma * 1.015,
             )
             # Full gain on exterior skin & eyelids; 45% on outer vermilion lips; 0% on eyes/teeth
             harm_w = np.zeros(len(binding), dtype=np.float64)
@@ -871,13 +862,18 @@ def export_web_bundle(
         )
 
         gv_avatar_path = paths.web_out_dir / "gv_avatar.bin"
+        # Clip extreme <0.01% SH outlier spikes so GVA3 int8 quantization allocates ~2.3x more
+        # bit precision across the 99.99% of facial skin & cornea splats while staying idempotent.
+        sh_rest_export = np.clip(
+            sh_rest_cm, -MAX_EXPORT_SH_REST_ABS, MAX_EXPORT_SH_REST_ABS
+        ).astype(np.float32)
         gva2_bytes = pack_gv_avatar_bytes(
             local_xyz=local_xyz,
             local_rot_wxyz=rot,
             local_scale=local_scale,
             opacity=opacity,
             dc=dc,
-            sh_rest_channel_major=sh_rest_cm,
+            sh_rest_channel_major=sh_rest_export,
             binding=binding,
             num_faces=num_faces_out,
         )

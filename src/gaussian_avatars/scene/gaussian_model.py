@@ -228,14 +228,28 @@ class GaussianModel:
                                                     lr_final=training_args.position_lr_final*self.spatial_lr_scale,
                                                     lr_delay_mult=training_args.position_lr_delay_mult,
                                                     max_steps=training_args.position_lr_max_steps)
+        self._attr_lr_base = {
+            "f_dc": training_args.feature_lr,
+            "f_rest": training_args.feature_lr / 20.0,
+            "opacity": training_args.opacity_lr,
+            "scaling": training_args.scaling_lr,
+            "rotation": training_args.rotation_lr,
+        }
+        self._attr_lr_max_steps = max(1, int(training_args.position_lr_max_steps))
 
     def update_learning_rate(self, iteration):
-        ''' Learning rate scheduling per step '''
+        ''' Learning rate scheduling per step (with gentle 1.0 -> 0.25 cosine decay on attributes) '''
+        progress = min(1.0, max(0.0, float(iteration) / float(getattr(self, "_attr_lr_max_steps", 24000))))
+        attr_mult = 0.25 + 0.75 * 0.5 * (1.0 + np.cos(np.pi * progress))
+        xyz_lr = None
         for param_group in self.optimizer.param_groups:
-            if param_group["name"] == "xyz":
-                lr = self.xyz_scheduler_args(iteration)
-                param_group['lr'] = lr
-                return lr
+            name = param_group["name"]
+            if name == "xyz":
+                xyz_lr = self.xyz_scheduler_args(iteration)
+                param_group['lr'] = xyz_lr
+            elif name in getattr(self, "_attr_lr_base", {}):
+                param_group['lr'] = self._attr_lr_base[name] * attr_mult
+        return xyz_lr
 
     def construct_list_of_attributes(self):
         l = ['x', 'y', 'z', 'nx', 'ny', 'nz']
@@ -484,6 +498,10 @@ class GaussianModel:
         selected_pts_mask = torch.logical_and(selected_pts_mask, self.densify_allowed_mask())
 
         stds = self.get_scaling[selected_pts_mask].repeat(N,1)
+        if self.binding is not None:
+            # Convert world-meter Gaussian stds to face-local coordinates before adding to self._xyz!
+            face_sc_rep = self.face_scaling[self.binding[selected_pts_mask]].repeat(N, 1).clamp_min(1e-5)
+            stds = stds / face_sc_rep
         means =torch.zeros((stds.size(0), 3),device="cuda")
         samples = torch.normal(mean=means, std=stds)
         rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)

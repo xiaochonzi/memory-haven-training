@@ -55,11 +55,13 @@ GAUSS_NEWTON_FINE_STEPS: int = 8
 COARSE_BLUR_SIGMA_PX: float = 2.2
 FINE_BLUR_SIGMA_PX: float = 0.55
 HUBER_DELTA_RGB: float = 0.045
-PRIOR_DAMPING_ROT: float = 0.02
-PRIOR_DAMPING_TRANS: float = 0.50
+PRIOR_DAMPING_ROT: float = 0.08
+PRIOR_DAMPING_TRANS: float = 200.0
 LM_STEP_DAMPING: float = 1e-3
-MAX_ORBIT_6DOF_ROT_RAD: float = 0.015  # ~0.86 deg safety cap
-MAX_ORBIT_6DOF_TRANS_M: float = 0.0025  # 2.5 mm safety cap
+MAX_ORBIT_6DOF_ROT_RAD: float = 0.0044  # ~0.25 deg seam-safe cap
+MAX_ORBIT_6DOF_TRANS_M: float = 0.0008  # 0.8 mm seam-safe cap
+MAX_ORBIT_6DOF_AZIMUTH_DEG: float = 45.0
+MIN_ORBIT_6DOF_REL_IMPROVEMENT: float = 0.03
 
 ORBIT_EXPOSURE_GAIN_MIN: float = 0.90
 ORBIT_EXPOSURE_GAIN_MAX: float = 1.12
@@ -505,7 +507,10 @@ def refine_orbit_camera_6dof_gauss_newton(
             break
 
     err_after = _eval_sharp_err(d_rot, d_tr)
-    if err_after + 1e-6 < err_before:
+    if (
+        err_after <= err_before * (1.0 - MIN_ORBIT_6DOF_REL_IMPROVEMENT)
+        and err_after + 1e-6 < err_before
+    ):
         d_rmat_fin = Rotation.from_rotvec(d_rot).as_matrix()
         r_new = d_rmat_fin @ r0
         t_new = (d_rmat_fin @ t0) + d_tr
@@ -635,7 +640,12 @@ def polish_orbit_cameras_and_exposures(
     eval_errs1: list[float] = []
 
     for i in range(n_views):
-        if i == anchor_idx or not is_eye_list[i] or n_surf == 0:
+        if (
+            i == anchor_idx
+            or not is_eye_list[i]
+            or abs(azimuths[i]) > MAX_ORBIT_6DOF_AZIMUTH_DEG
+            or n_surf == 0
+        ):
             refined_c2ws.append(opengl_c2ws[i].copy())
             refined_flags.append(False)
             rot_degs.append(0.0)
@@ -677,72 +687,11 @@ def polish_orbit_cameras_and_exposures(
             eval_errs0.append(e0)
             eval_errs1.append(e1)
 
-    # 4. Frontal-anchored per-view 3-channel foreground exposure & white-balance normalization
+    # 4. Preserve native P0 radiometric lighting field across all 360 deg views:
+    # Frozen P0 outer_shell.npz was trained on the original orbit images, so baking cross-azimuth
+    # frontal-anchored exposure gains into orbit pixels mistakes directional Lambertian shading
+    # for AE drift and induces a -7%..-10% right-cheek seam step against outer_shell.
     gains: list[NDArray[np.float32]] = [np.ones(3, dtype=np.float32) for _ in range(n_views)]
-    if n_surf > 0:
-        # Seed canonical frontal reference colors from anchor view first, then expand by azimuth
-        anchor_rgb = np.zeros((n_surf, 3), dtype=np.float64)
-        anchor_hit = np.zeros((n_surf,), dtype=bool)
-
-        view_vis: list[tuple[NDArray[np.intp], NDArray[np.float64]]] = []
-        for i in range(n_views):
-            h_i, w_i = imgs_f64[i].shape[:2]
-            fx_i = 0.5 * float(w_i) / math.tan(0.5 * float(fovxs_rad[i]))
-            r_i, t_i, cp_i = _opengl_c2w_to_opencv_w2c(refined_c2ws[i])
-            vis_i, u_i, v_i, _ = _select_visible_surfels(
-                surf_pts,
-                surf_nrms,
-                verts_world,
-                faces,
-                r_i,
-                t_i,
-                cp_i,
-                fx_i,
-                w_i,
-                h_i,
-                fg_masks_u8[i],
-                min_cos=0.35,
-            )
-            if len(vis_i) > 0:
-                col_i, _, _ = _bilinear_sample_rgb_and_grad(imgs_f64[i], u_i, v_i)
-                # Reject shadow/highlight outliers when calibrating skin exposure
-                luma_i = 0.299 * col_i[:, 0] + 0.587 * col_i[:, 1] + 0.114 * col_i[:, 2]
-                mid_tone = (luma_i > 0.16) & (luma_i < 0.92)
-                vis_i = vis_i[mid_tone]
-                col_i = col_i[mid_tone]
-            else:
-                col_i = np.zeros((0, 3), dtype=np.float64)
-            view_vis.append((vis_i, col_i))
-
-        vis_a, col_a = view_vis[anchor_idx]
-        if len(vis_a) > 0:
-            anchor_rgb[vis_a] = col_a
-            anchor_hit[vis_a] = True
-
-        # Process views ordered by |azimuth| so frontal skin exposure propagates smoothly to 90 deg
-        order_by_az = sorted(
-            range(n_views),
-            key=lambda i: (0 if i == anchor_idx else 1, abs(azimuths[i]), abs(elevations[i])),
-        )
-        for i in order_by_az:
-            if i == anchor_idx:
-                continue
-            vis_i, col_i = view_vis[i]
-            if len(vis_i) == 0:
-                continue
-            ov = anchor_hit[vis_i]
-            if int(np.count_nonzero(ov)) >= MIN_EXPOSURE_OVERLAP_SURFELS:
-                ref_med = np.median(anchor_rgb[vis_i[ov]], axis=0)
-                cur_med = np.maximum(np.median(col_i[ov], axis=0), 0.05)
-                ratio = np.clip(ref_med / cur_med, ORBIT_EXPOSURE_GAIN_MIN, ORBIT_EXPOSURE_GAIN_MAX)
-                gains[i] = ratio.astype(np.float32)
-                if is_eye_list[i]:
-                    unseen = ~ov
-                    if np.any(unseen):
-                        anchor_rgb[vis_i[unseen]] = np.clip(
-                            col_i[unseen] * ratio[None, :], 0.0, 1.0
-                        )
-                        anchor_hit[vis_i[unseen]] = True
 
     telemetries: list[OrbitFramePolishTelemetry] = []
     for i in range(n_views):
