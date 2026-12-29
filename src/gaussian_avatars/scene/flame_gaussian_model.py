@@ -18,9 +18,9 @@ from utils.graphics_utils import compute_face_orientation
 # from pytorch3d.transforms import matrix_to_quaternion
 from roma import rotmat_to_unitquat, quat_xyzw_to_wxyz
 
-# Run v5.2 pure-3DGS per-face densification caps: un-choke periocular upper-lid fold (2.6)
+# Per-face densification caps: keep Run v5.1 silky eye-skin cap (1.25) & rich teeth/oral (12.0)
 DENSIFY_GROWTH_SKIN = 2.4
-DENSIFY_GROWTH_EYE_SKIN = 2.6
+DENSIFY_GROWTH_EYE_SKIN = 1.25
 DENSIFY_GROWTH_LEARNABLE = 12.0
 DENSIFY_MIN_CAP_SKIN = 3.0
 DENSIFY_MIN_CAP_LEARNABLE = 12.0

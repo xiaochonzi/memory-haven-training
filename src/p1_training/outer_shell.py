@@ -95,22 +95,18 @@ SCLERA_STARTER_OPACITY: float = 0.300
 FALLBACK_SEED_WORLD_SCALE_M: float = 0.00090
 FALLBACK_SEED_OPACITY: float = 0.008
 
-# Run v5.2 single-source skin: safe forehead/cheek/chin boundaries & clean periocular/oral carving
+# Run v5.1/v5.2 winning single-source skin: keep silky Run v5.1 eyelid/skin anchoring while
+# eliminating face-core mouth floaters and deep buried throat filler (>14mm inward).
 INNER_FACE_ELLIPSE_FADE_M: float = 0.034
-INNER_FACE_CHIN_FADE_M: float = 0.012
-CHIN_CUT_BELOW_JAW_M: float = 0.007
+INNER_FACE_CHIN_FADE_M: float = 0.016
+CHIN_CUT_BELOW_JAW_M: float = 0.004
 CHIN_Y_CUT_EXTRA_M: float = 0.004
 ANCHOR_WEIGHT_SKIN: float = 1.0
-ANCHOR_WEIGHT_EYELID: float = 0.0
-ANCHOR_WEIGHT_PERIOCULAR_FOLD: float = 0.12
+ANCHOR_WEIGHT_EYELID: float = 0.15
 ANCHOR_WEIGHT_LIP_PARTING: float = 0.15
 ANCHOR_WEIGHT_EYEBALL: float = 0.0
-PERIOCULAR_FOLD_HALF_WIDTH_M: float = 0.0140
-PERIOCULAR_FOLD_Y_MIN_M: float = -0.0045
-PERIOCULAR_FOLD_Y_CORE_MAX_M: float = 0.0075
-PERIOCULAR_FOLD_Y_FADE_MAX_M: float = 0.0115
 SCLERA_STARTER_Y_LIMIT_M: float = 0.0055
-ORAL_INTERIOR_DARKEN_DEPTH_M: float = 0.008
+ORAL_INTERIOR_DARKEN_DEPTH_M: float = 0.014
 ORAL_INTERIOR_DARKEN_RGB: tuple[float, float, float] = (0.05, 0.025, 0.025)
 FACE_CORE_W_START: float = 0.60
 FACE_CORE_W_WIDTH: float = 0.35
@@ -1118,18 +1114,17 @@ def build_outer_shell_bundle(
     kept_dc = cloud.dc[keep_out].copy()
     kept_sh_rest = cloud.sh_rest_cm[keep_out].copy()
 
-    # Run v5.2: darken strictly buried interior-skull Brush filler splats behind the open-backed
-    # FLAME inner_mouth cavity (>10mm inward from exterior FLAME surface) so oblique Yaw ±30..60°
-    # rays entering a wide-open mouth never hit bright pale-tan skull filler while keeping head
-    # silhouette 100% watertight. Touches 0 splats within 10mm of the exterior skin surface.
+    # Darken strictly deep interior-skull Brush filler splats behind the open-backed FLAME
+    # inner_mouth cavity (>14mm inward from exterior FLAME & |x| < 36mm so right/left cheek skin
+    # is NEVER touched!) so oblique Yaw ±30..60° rays entering an open mouth hit dark shadow.
     buried_oral_skull = (
         (dist_skin[keep_out] > ORAL_INTERIOR_DARKEN_DEPTH_M)
         & (noff_m_all[keep_out] < -ORAL_INTERIOR_DARKEN_DEPTH_M)
-        & (np.abs(kept_pos_f64[:, 0] - anatomy.eye_mid[0]) < 0.052)
-        & (kept_pos_f64[:, 1] > anatomy.chin_bottom_y + 0.014)
-        & (kept_pos_f64[:, 1] < anatomy.eye_mid[1] - 0.034)
-        & (kept_pos_f64[:, 2] > anatomy.eye_mid[2] - 0.058)
-        & (kept_pos_f64[:, 2] < anatomy.eye_mid[2] + 0.018)
+        & (np.abs(kept_pos_f64[:, 0] - anatomy.eye_mid[0]) < 0.036)
+        & (kept_pos_f64[:, 1] > anatomy.chin_bottom_y + 0.016)
+        & (kept_pos_f64[:, 1] < anatomy.eye_mid[1] - 0.042)
+        & (kept_pos_f64[:, 2] > anatomy.eye_mid[2] - 0.055)
+        & (kept_pos_f64[:, 2] < anatomy.eye_mid[2] + 0.005)
     )
     if np.any(buried_oral_skull):
         dark_rgb = np.array(ORAL_INTERIOR_DARKEN_RGB, dtype=np.float32)
@@ -1217,35 +1212,10 @@ def build_outer_shell_bundle(
     in_dc_p0 = cloud.dc[keep_in].copy()
     in_sh_rest_p0 = cloud.sh_rest_cm[keep_in].copy()
 
-    # Run v5.2 appearance anchoring: static cheek/forehead/nose/brow skin keeps sharp P0 orbit
-    # tone (1.0); eyelids (0.0) and periocular upper-lid fold (0.12 -> 1.0 smoothly below brows)
-    # are unlocked from downward-gaze P0 so alert straight-gaze upper lids & crisp lashes form!
+    # Keep Run v5.1 silky multi-view P0 anchoring on static skin (1.0) and gentle 0.15 anchoring
+    # on eyelids & lip-parting zone (ablation proved un-anchoring upper-lid fold to 0.0/0.12 caused
+    # monocular-video speckled crust on upper eyelids!).
     anchor_p0 = np.full(int(np.count_nonzero(keep_in)), ANCHOR_WEIGHT_SKIN, dtype=np.float32)
-    in_pos_f64 = pos_f64[keep_in]
-    for eye_c in (anatomy.left_eye_center, anatomy.right_eye_center):
-        dx_e = np.abs(in_pos_f64[:, 0] - eye_c[0])
-        dy_e = in_pos_f64[:, 1] - eye_c[1]
-        in_fold = (
-            topo.exterior_skin_faces[in_bind_p0]
-            & (dx_e < PERIOCULAR_FOLD_HALF_WIDTH_M)
-            & (dy_e >= PERIOCULAR_FOLD_Y_MIN_M)
-            & (dy_e <= PERIOCULAR_FOLD_Y_FADE_MAX_M)
-        )
-        if np.any(in_fold):
-            t_y = smooth_step_cos(
-                (dy_e[in_fold] - PERIOCULAR_FOLD_Y_CORE_MAX_M)
-                / max(1e-5, PERIOCULAR_FOLD_Y_FADE_MAX_M - PERIOCULAR_FOLD_Y_CORE_MAX_M)
-            )
-            t_x = smooth_step_cos(
-                (dx_e[in_fold] - PERIOCULAR_FOLD_HALF_WIDTH_M * 0.72)
-                / max(1e-5, PERIOCULAR_FOLD_HALF_WIDTH_M * 0.28)
-            )
-            t_blend = np.maximum(t_y, t_x)
-            fold_w = (
-                ANCHOR_WEIGHT_PERIOCULAR_FOLD
-                + (ANCHOR_WEIGHT_SKIN - ANCHOR_WEIGHT_PERIOCULAR_FOLD) * t_blend
-            ).astype(np.float32)
-            anchor_p0[in_fold] = np.minimum(anchor_p0[in_fold], fold_w)
     anchor_p0[topo.eyelid_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYELID
     anchor_p0[lip_parting_zone[keep_in]] = ANCHOR_WEIGHT_LIP_PARTING
     anchor_p0[topo.eyeball_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYEBALL

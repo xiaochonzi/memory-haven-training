@@ -97,7 +97,7 @@ def test_v4_bundle_anchors_and_learnable_mask_on_live_assets(tmp_path: Path) -> 
         & (out_p[:, 2] > anatomy.nose_tip_z - 0.040)
     )
     assert int(np.count_nonzero(in_mouth_box)) == 0
-    # Eyelids are un-anchored (0.0) while static cheek/forehead skin remains 1.0
+    # Eyelids keep gentle 0.15 anchoring while static cheek/forehead skin remains 1.0
     eyelid_inner = bundle.eyelid_face_mask[bundle.inner_binding]
     assert bool(np.any(eyelid_inner))
-    assert float(np.max(bundle.inner_anchor_weight[eyelid_inner])) == 0.0
+    assert float(np.max(bundle.inner_anchor_weight[eyelid_inner])) <= 0.20

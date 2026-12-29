@@ -1010,27 +1010,10 @@ def export_web_bundle(
         ).astype(np.float32)
 
         drive_paths: dict[str, Path] = {}
-        fallback_frontal_eyes = derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=1)
-        frontal_eyes = calibrate_frontal_eyes_pose_from_trained_iris(
-            local_xyz=local_xyz,
-            opacity=opacity,
-            dc=dc,
-            binding=binding,
-            v_shaped_fixed=v_shaped_fixed,
-            j_regressor=j_regressor,
-            lbs_weights=lbs_weights,
-            base_faces=base_faces,
-            canonical_translation=t_orbit0,
-            fallback_eyes_pose=fallback_frontal_eyes,
-        )
-        print(
-            f"[export-web] calibrated straight-gaze eyes_pose="
-            f"{np.degrees(frontal_eyes[[0, 3]]).round(2).tolist()} deg "
-            f"(raw median={np.degrees(fallback_frontal_eyes[[0, 3]]).round(2).tolist()} deg)"
-        )
+        # Keep trained conjugate camera-facing median pitch (ablation proved overriding eyes_pose
+        # upward from +5.16 deg exposes unseen lower sclera speckles on resting neutral frames).
+        frontal_eyes = derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=1)
         neutral_row = derive_calm_frontal_neutral_row(all_118, t_orbit0, start_dynamic_ts=1)
-        n_expr_s = int(FlameTopologyConst.NUM_EXPR_PARAMS)
-        neutral_row[0, n_expr_s + 9 : n_expr_s + 15] = frontal_eyes
         neutral_path = paths.web_out_dir / "drive_neutral.bin"
         neutral_path.write_bytes(pack_drive_track_bytes(neutral_row))
         drive_paths["neutral"] = neutral_path

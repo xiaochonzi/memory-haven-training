@@ -87,7 +87,7 @@ def run_gaussian_avatars_training(
         "--feature_lr",
         "0.0012",
         "--opacity_lr",
-        "0.016",
+        "0.008",
         "--scaling_lr",
         "0.0025",
         "--rotation_lr",

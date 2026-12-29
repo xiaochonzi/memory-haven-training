@@ -45,7 +45,7 @@ except ImportError:
     TENSORBOARD_FOUND = False
 
 ORBIT_SAMPLE_PROBABILITY = 0.54
-ORBIT_IRIS_SOFT_FLOOR = 0.02
+ORBIT_IRIS_SOFT_FLOOR = 0.28
 # Run v5 pure-3DGS: strict 0.0 RGB supervision from low-res dynamic video onto static skin!
 # Dynamic frames supervise ONLY dynamic eye/mouth/oral/teeth ROIs + grown silhouette alpha.
 DYNAMIC_SKIN_BASE_WEIGHT = 0.0
@@ -64,7 +64,7 @@ SURFEL_SKIN_MAX_THICKNESS_M = 0.00032
 SURFEL_SKIN_OFFSET_TOL_M = 0.00075
 LAMBDA_ORBIT_EDGE = 0.14
 LAMBDA_DYN_MOUTH_EDGE = 0.05
-LAMBDA_DYN_EYE_EDGE = 0.04
+LAMBDA_DYN_EYE_EDGE = 0.00
 LAMBDA_ALPHA = 0.40
 ALPHA_DYN_ELLIPSE_GROW = 1.25
 _COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -658,7 +658,7 @@ def training(
                         ):
                             m_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
                             losses["mouth_edge"] = m_edge * LAMBDA_DYN_MOUTH_EDGE
-                        elif key == "eyes_box":
+                        elif key == "eyes_box" and LAMBDA_DYN_EYE_EDGE > 0.0:
                             e_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
                             losses["eye_edge"] = e_edge * LAMBDA_DYN_EYE_EDGE
                         roi_weight_total += w_roi

@@ -61,15 +61,14 @@ OPENGL_TO_OPENCV_CAM: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
 SKIN_GAIN_MIN: float = 0.90
 SKIN_GAIN_MAX: float = 1.10
-# Run v5.2: expand downward-gaze orbit eye cutout horizontally (±13.5mm) and vertically upward
-# (+1.8mm center shift, ±8.5mm -> dy in [-6.7, +10.3]mm) so drooping orbit upper-lid folds stop
-# fighting straight-gaze dynamic eyes while keeping eyebrows (dy >= +14mm) & bridge owned by orbit.
-ORBIT_IRIS_HALF_WIDTH_M: float = 0.0135
-ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0085
-ORBIT_IRIS_Y_OFFSET_M: float = 0.0018
-DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0150
-DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0095
-DYN_EYE_FOCUS_Y_OFFSET_M: float = 0.0015
+# Run v5.1/v5.2 winning orbit iris softening: keeps 210-view orbit 3D geometry rock-solid on
+# upper eyelid skin (ablation proved widening to 13.5mm/8.5mm caused monocular eyelid crust).
+ORBIT_IRIS_HALF_WIDTH_M: float = 0.0080
+ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0058
+ORBIT_IRIS_Y_OFFSET_M: float = 0.0
+DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0110
+DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0075
+DYN_EYE_FOCUS_Y_OFFSET_M: float = 0.0
 EYE_CUTOUT_HALF_WIDTH_M: float = 0.0090
 EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0055
 IRIS_DETECT_HALF_WIDTH_M: float = 0.0140
