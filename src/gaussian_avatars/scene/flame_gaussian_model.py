@@ -18,9 +18,9 @@ from utils.graphics_utils import compute_face_orientation
 # from pytorch3d.transforms import matrix_to_quaternion
 from roma import rotmat_to_unitquat, quat_xyzw_to_wxyz
 
-# Run v5.1 pure-3DGS per-face densification caps: pore-scale surfels + rich incisor teeth detail
+# Run v5.2 pure-3DGS per-face densification caps: un-choke periocular upper-lid fold (2.6)
 DENSIFY_GROWTH_SKIN = 2.4
-DENSIFY_GROWTH_EYE_SKIN = 1.25
+DENSIFY_GROWTH_EYE_SKIN = 2.6
 DENSIFY_GROWTH_LEARNABLE = 12.0
 DENSIFY_MIN_CAP_SKIN = 3.0
 DENSIFY_MIN_CAP_LEARNABLE = 12.0
@@ -45,6 +45,10 @@ class FlameGaussianModel(GaussianModel):
         self.is_warm_started = False
         self.eye_region_face_mask = None
         self.oral_cavity_face_mask = None
+        self.eyeball_face_mask = None
+        self.eyelid_face_mask = None
+        self.teeth_face_mask = None
+        self.lips_tight_face_mask = None
         self.face_surface_h = None
 
         # binding is initialized once the mesh topology is known
@@ -92,6 +96,20 @@ class FlameGaussianModel(GaussianModel):
                 self.oral_cavity_face_mask = torch.from_numpy(
                     np.asarray(data["oral_cavity_face_mask"], dtype=np.bool_)
                 ).to(dtype=torch.bool, device="cuda")
+            for mask_attr in (
+                "eyeball_face_mask",
+                "eyelid_face_mask",
+                "teeth_face_mask",
+                "lips_tight_face_mask",
+            ):
+                if mask_attr in data:
+                    arr = np.asarray(data[mask_attr], dtype=np.bool_)
+                    if arr.size == total_faces:
+                        setattr(
+                            self,
+                            mask_attr,
+                            torch.from_numpy(arr).to(dtype=torch.bool, device="cuda"),
+                        )
             if "face_surface_h" in data:
                 self.face_surface_h = torch.from_numpy(
                     np.asarray(data["face_surface_h"], dtype=np.float32)
@@ -165,16 +183,25 @@ class FlameGaussianModel(GaussianModel):
         self,
         min_world_scale=0.00010,
         max_skin_world_scale=0.0022,
-        max_eye_world_scale=0.0019,
+        max_eye_world_scale=0.0012,
+        max_eyeball_world_scale=0.0011,
+        max_teeth_world_scale=0.0011,
         max_oral_world_scale=0.0014,
         max_anisotropy=10.0,
-        max_eye_outward_normal=0.0012,
+        max_eyeball_outward_normal=0.00035,
+        max_eye_outward_normal=0.0015,
         max_skin_outward_rel=0.0012,
-        max_oral_outward_normal=0.0035,
-        min_eye_inward_normal=-0.0038,
+        max_teeth_outward_normal=0.0015,
+        max_oral_outward_normal=0.0015,
+        min_eyeball_inward_normal=-0.0012,
+        min_eye_inward_normal=-0.0020,
         min_skin_inward_rel=-0.0022,
-        min_oral_inward_normal=-0.0100,
-        max_eye_tangential=0.0042,
+        min_teeth_inward_normal=-0.0020,
+        min_oral_inward_normal=-0.0035,
+        max_eyeball_tangential=0.0032,
+        max_eye_tangential=0.0040,
+        max_teeth_tangential=0.0022,
+        max_oral_tangential=0.0030,
         max_skin_tangential=0.0068,
     ):
         if self.binding is None or self._scaling.numel() == 0:
@@ -184,23 +211,32 @@ class FlameGaussianModel(GaussianModel):
         with torch.no_grad():
             sf_col = self.face_scaling[self.binding].reshape(-1, 1).clamp_min(1e-5)
             n_pts = self.binding.shape[0]
-            if (
-                self.eye_region_face_mask is not None
-                and self.eye_region_face_mask.numel() > 0
-            ):
-                is_eye = self.eye_region_face_mask[self.binding]
-            else:
-                is_eye = torch.zeros((n_pts,), dtype=torch.bool, device=sf_col.device)
-            if (
-                self.oral_cavity_face_mask is not None
-                and self.oral_cavity_face_mask.numel() > 0
-            ):
-                is_oral = self.oral_cavity_face_mask[self.binding]
-            else:
-                is_oral = torch.zeros((n_pts,), dtype=torch.bool, device=sf_col.device)
+            zeros_b = torch.zeros((n_pts,), dtype=torch.bool, device=sf_col.device)
+            is_eye = (
+                self.eye_region_face_mask[self.binding]
+                if self.eye_region_face_mask is not None and self.eye_region_face_mask.numel() > 0
+                else zeros_b
+            )
+            is_eyeball = (
+                self.eyeball_face_mask[self.binding]
+                if self.eyeball_face_mask is not None and self.eyeball_face_mask.numel() > 0
+                else zeros_b
+            )
+            is_oral = (
+                self.oral_cavity_face_mask[self.binding]
+                if self.oral_cavity_face_mask is not None and self.oral_cavity_face_mask.numel() > 0
+                else zeros_b
+            )
+            is_teeth = (
+                self.teeth_face_mask[self.binding]
+                if self.teeth_face_mask is not None and self.teeth_face_mask.numel() > 0
+                else zeros_b
+            )
 
             max_ws = torch.where(is_eye, max_eye_world_scale, max_skin_world_scale)
-            max_ws = torch.where(is_oral, max_oral_world_scale, max_ws).unsqueeze(1)
+            max_ws = torch.where(is_eyeball, max_eyeball_world_scale, max_ws)
+            max_ws = torch.where(is_oral, max_oral_world_scale, max_ws)
+            max_ws = torch.where(is_teeth, max_teeth_world_scale, max_ws).unsqueeze(1)
             min_log_s = torch.log(min_world_scale / sf_col)
             max_log_s = torch.log(max_ws / sf_col)
             self._scaling.data.clamp_(min=min_log_s, max=max_log_s)
@@ -216,32 +252,32 @@ class FlameGaussianModel(GaussianModel):
             else:
                 surf_h_b = torch.zeros((n_pts,), dtype=metric_xyz.dtype, device=sf_col.device)
 
-            # Skin normal bounds follow local P0 surface_h so jaw/cheek splats stay flush with
-            # outer_shell instead of being shoved outward to 0.0; oral/teeth keep deep 3D freedom.
-            max_out_n = torch.where(
-                is_oral,
-                torch.full_like(surf_h_b, max_oral_outward_normal),
-                torch.where(
-                    is_eye,
-                    torch.full_like(surf_h_b, max_eye_outward_normal),
-                    surf_h_b + max_skin_outward_rel,
-                ),
-            )
-            min_in_n = torch.where(
-                is_oral,
-                torch.full_like(surf_h_b, min_oral_inward_normal),
-                torch.where(
-                    is_eye,
-                    torch.full_like(surf_h_b, min_eye_inward_normal),
-                    surf_h_b + min_skin_inward_rel,
-                ),
-            )
+            # Run v5.2 split anatomical bounds:
+            # - Skin stays flush with local P0 surface_h (zero cheek/jaw step!).
+            # - Eyeballs stay strictly <= +0.35mm outward so white sclera never pokes through lids.
+            # - Teeth & inner_mouth stay tightly locked to the curved 3D dental arch so monocular
+            #   frontal video never scatters depth floaters that shear at oblique Yaw ±30..60°.
+            max_out_n = surf_h_b + max_skin_outward_rel
+            max_out_n = torch.where(is_eye, torch.full_like(surf_h_b, max_eye_outward_normal), max_out_n)
+            max_out_n = torch.where(is_eyeball, torch.full_like(surf_h_b, max_eyeball_outward_normal), max_out_n)
+            max_out_n = torch.where(is_oral, torch.full_like(surf_h_b, max_oral_outward_normal), max_out_n)
+            max_out_n = torch.where(is_teeth, torch.full_like(surf_h_b, max_teeth_outward_normal), max_out_n)
+
+            min_in_n = surf_h_b + min_skin_inward_rel
+            min_in_n = torch.where(is_eye, torch.full_like(surf_h_b, min_eye_inward_normal), min_in_n)
+            min_in_n = torch.where(is_eyeball, torch.full_like(surf_h_b, min_eyeball_inward_normal), min_in_n)
+            min_in_n = torch.where(is_oral, torch.full_like(surf_h_b, min_oral_inward_normal), min_in_n)
+            min_in_n = torch.where(is_teeth, torch.full_like(surf_h_b, min_teeth_inward_normal), min_in_n)
+
             metric_xyz[:, 1] = torch.minimum(
                 torch.maximum(metric_xyz[:, 1], min_in_n), max_out_n
             )
 
             tang = torch.hypot(metric_xyz[:, 0], metric_xyz[:, 2]).clamp_min(1e-8)
             max_tang = torch.where(is_eye, max_eye_tangential, max_skin_tangential)
+            max_tang = torch.where(is_eyeball, max_eyeball_tangential, max_tang)
+            max_tang = torch.where(is_oral, max_oral_tangential, max_tang)
+            max_tang = torch.where(is_teeth, max_teeth_tangential, max_tang)
             over_t = tang > max_tang
             if over_t.any():
                 t_scale = torch.where(over_t, max_tang / tang, torch.ones_like(tang))

@@ -45,21 +45,26 @@ except ImportError:
     TENSORBOARD_FOUND = False
 
 ORBIT_SAMPLE_PROBABILITY = 0.54
-ORBIT_IRIS_SOFT_FLOOR = 0.28
+ORBIT_IRIS_SOFT_FLOOR = 0.02
 # Run v5 pure-3DGS: strict 0.0 RGB supervision from low-res dynamic video onto static skin!
 # Dynamic frames supervise ONLY dynamic eye/mouth/oral/teeth ROIs + grown silhouette alpha.
 DYNAMIC_SKIN_BASE_WEIGHT = 0.0
 MAX_INNER_SPLATS = 125_000
-# Run v5.1: single-source skin appearance anchoring + SH1 parity on skin + surface_h-centered surfel
+# Run v5.2: single-source skin appearance anchoring + decoupled frontal-only SH damping
 LAMBDA_ANCHOR_DC = 0.12
 LAMBDA_ANCHOR_REST = 0.05
 LAMBDA_ANCHOR_OPACITY = 0.08
 LAMBDA_SKIN_SH_HIGH = 0.45
+LAMBDA_ORAL_SH_HIGH = 0.80
+LAMBDA_ORAL_SH_LOW = 0.15
+LAMBDA_LIP_EYELID_SH_HIGH = 0.45
+LAMBDA_EYEBALL_SH_HIGH = 0.15
 LAMBDA_SURFEL_FLAT = 0.22
 SURFEL_SKIN_MAX_THICKNESS_M = 0.00032
 SURFEL_SKIN_OFFSET_TOL_M = 0.00075
 LAMBDA_ORBIT_EDGE = 0.14
 LAMBDA_DYN_MOUTH_EDGE = 0.05
+LAMBDA_DYN_EYE_EDGE = 0.04
 LAMBDA_ALPHA = 0.40
 ALPHA_DYN_ELLIPSE_GROW = 1.25
 _COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -653,6 +658,9 @@ def training(
                         ):
                             m_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
                             losses["mouth_edge"] = m_edge * LAMBDA_DYN_MOUTH_EDGE
+                        elif key == "eyes_box":
+                            e_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
+                            losses["eye_edge"] = e_edge * LAMBDA_DYN_EYE_EDGE
                         roi_weight_total += w_roi
             if roi_accum is not None and roi_weight_total > 0.0:
                 losses["roi"] = roi_accum / max(1.0, roi_weight_total * 0.5)
@@ -728,17 +736,45 @@ def training(
             d_rest = (gaussians._features_rest - aux["anchor_rest"]).abs().mean(dim=(1, 2))
             # Symmetric opacity anchor prevents Run v5 opacity saturation (>25% pinned at 1.0)
             d_op = (gaussians.get_opacity.squeeze(1) - aux["anchor_op"]).abs()
-            # Match P0 outer_shell SH1 parity on anchored skin while leaving eyeballs full SH3!
+            # Match P0 outer_shell SH1 parity on anchored skin, AND decouple SH2/SH3 damping for
+            # frontal-only dynamic oral/teeth/lip/eyelid/eyeball faces so oblique Yaw ±30..60° never
+            # suffers 20x SH2/SH3 view-dependence blowups!
             if gaussians._features_rest.shape[1] > 3:
                 d_sh_high = gaussians._features_rest[:, 3:, :].pow(2).mean(dim=(1, 2))
+                d_sh_low = gaussians._features_rest[:, :3, :].pow(2).mean(dim=(1, 2))
             else:
                 d_sh_high = torch.zeros_like(d_dc)
+                d_sh_low = torch.zeros_like(d_dc)
             losses["anchor"] = (
                 LAMBDA_ANCHOR_DC * (a_w * d_dc).sum()
                 + LAMBDA_ANCHOR_REST * (a_w * d_rest).sum()
                 + LAMBDA_ANCHOR_OPACITY * (a_w * d_op).sum()
                 + LAMBDA_SKIN_SH_HIGH * (a_w * d_sh_high).sum()
             ) / a_sum
+
+            if gaussians.binding is not None and gaussians._features_rest.shape[1] > 3:
+                sh_reg = torch.zeros((), dtype=d_sh_high.dtype, device=d_sh_high.device)
+                oral_m = getattr(gaussians, "oral_cavity_face_mask", None)
+                if oral_m is not None and oral_m.numel() > 0:
+                    is_o = oral_m[gaussians.binding]
+                    if is_o.any():
+                        sh_reg = sh_reg + LAMBDA_ORAL_SH_HIGH * d_sh_high[is_o].mean() + LAMBDA_ORAL_SH_LOW * d_sh_low[is_o].mean()
+                lip_m = getattr(gaussians, "lips_tight_face_mask", None)
+                lid_m = getattr(gaussians, "eyelid_face_mask", None)
+                if (lip_m is not None and lip_m.numel() > 0) or (lid_m is not None and lid_m.numel() > 0):
+                    is_ll = torch.zeros_like(d_sh_high, dtype=torch.bool)
+                    if lip_m is not None and lip_m.numel() > 0:
+                        is_ll = is_ll | lip_m[gaussians.binding]
+                    if lid_m is not None and lid_m.numel() > 0:
+                        is_ll = is_ll | lid_m[gaussians.binding]
+                    if is_ll.any():
+                        sh_reg = sh_reg + LAMBDA_LIP_EYELID_SH_HIGH * d_sh_high[is_ll].mean()
+                eb_m = getattr(gaussians, "eyeball_face_mask", None)
+                if eb_m is not None and eb_m.numel() > 0:
+                    is_eb = eb_m[gaussians.binding]
+                    if is_eb.any():
+                        sh_reg = sh_reg + LAMBDA_EYEBALL_SH_HIGH * d_sh_high[is_eb].mean()
+                losses["frontal_sh"] = sh_reg
 
             # Flat-surfel skin manifold regularization centered around local P0 surface_h so
             # jaw/cheek skin hugs the real P0 surface smoothly instead of stepping off outer_shell.

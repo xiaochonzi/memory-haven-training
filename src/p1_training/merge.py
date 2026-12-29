@@ -61,12 +61,15 @@ OPENGL_TO_OPENCV_CAM: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
 SKIN_GAIN_MIN: float = 0.90
 SKIN_GAIN_MAX: float = 1.10
-# Run v5.1: slightly wider orbit iris softening so downward-glancing orbit lid crease doesn't
-# get Sobel-sharpened over the iris, paired with resting-eyelid-calibrated dynamic focus.
-ORBIT_IRIS_HALF_WIDTH_M: float = 0.0080
-ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0058
-DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0110
-DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0075
+# Run v5.2: expand downward-gaze orbit eye cutout horizontally (±13.5mm) and vertically upward
+# (+1.8mm center shift, ±8.5mm -> dy in [-6.7, +10.3]mm) so drooping orbit upper-lid folds stop
+# fighting straight-gaze dynamic eyes while keeping eyebrows (dy >= +14mm) & bridge owned by orbit.
+ORBIT_IRIS_HALF_WIDTH_M: float = 0.0135
+ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0085
+ORBIT_IRIS_Y_OFFSET_M: float = 0.0018
+DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0150
+DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0095
+DYN_EYE_FOCUS_Y_OFFSET_M: float = 0.0015
 EYE_CUTOUT_HALF_WIDTH_M: float = 0.0090
 EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0055
 IRIS_DETECT_HALF_WIDTH_M: float = 0.0140
@@ -896,7 +899,8 @@ def merge_orbit_and_dynamic_takes(
         }
         iris_softboxes: list[list[float]] = []
         if cam_pos[2] > 0.04:
-            eye_pts = np.vstack([anatomy.left_eye_center, anatomy.right_eye_center])
+            eye_pts = np.vstack([anatomy.left_eye_center, anatomy.right_eye_center]).copy()
+            eye_pts[:, 1] += ORBIT_IRIS_Y_OFFSET_M
             eu, ev, ez, fx_i = project_points_centered(
                 eye_pts, canon_c2w, fovx_i, width_i, height_i
             )
@@ -1399,15 +1403,20 @@ def merge_orbit_and_dynamic_takes(
                     roi_meta_dyn["eye_cutouts"] = dyn_cutouts
                     roi_meta_dyn.pop("eyes_box", None)
             else:
+                eye_focus_pts = np.vstack([le_c, re_c]).copy()
+                eye_focus_pts[:, 1] += DYN_EYE_FOCUS_Y_OFFSET_M
+                efu, efv, efz, _ = project_points_centered(
+                    eye_focus_pts, c2w_orbit_gl, fovx_d, w_d, h_d
+                )
                 focus_ellipses: list[list[float]] = []
                 for k in range(2):
-                    if ez[k] > 0.15:
-                        ru = fx_d * DYN_EYE_FOCUS_HALF_WIDTH_M / float(ez[k])
-                        rv = fx_d * DYN_EYE_FOCUS_HALF_HEIGHT_M / float(ez[k])
+                    if efz[k] > 0.15:
+                        ru = fx_d * DYN_EYE_FOCUS_HALF_WIDTH_M / float(efz[k])
+                        rv = fx_d * DYN_EYE_FOCUS_HALF_HEIGHT_M / float(efz[k])
                         focus_ellipses.append(
                             [
-                                round(float(eu[k]), 2),
-                                round(float(ev[k]), 2),
+                                round(float(efu[k]), 2),
+                                round(float(efv[k]), 2),
                                 round(ru, 2),
                                 round(rv, 2),
                             ]

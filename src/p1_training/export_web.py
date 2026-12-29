@@ -49,10 +49,16 @@ LEGACY_WEB_TAKE_FILENAMES: dict[str, str] = {
 
 MIN_EXPORT_INNER_OPACITY: float = 0.008
 MAX_EXPORT_WORLD_SCALE_M: float = 0.0055
-MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0022
-MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0014
+MAX_EXPORT_EYE_WORLD_SCALE_M: float = 0.0014
+MAX_EXPORT_EYEBALL_WORLD_SCALE_M: float = 0.0012
+MAX_EXPORT_EYE_OUTWARD_NORMAL_M: float = 0.0016
+MAX_EXPORT_EYEBALL_OUTWARD_NORMAL_M: float = 0.0004
 MAX_EXPORT_SKIN_OUTWARD_NORMAL_M: float = 0.0035
 MAX_EXPORT_INWARD_NORMAL_M: float = -0.0140
+MAX_EXPORT_ORAL_SH1_ABS: float = 0.08
+TARGET_STRAIGHT_GAZE_ELEV_RAD: float = -0.015
+MAX_IRIS_CALIBRATED_PITCH_RAD: float = 0.085
+MIN_IRIS_CALIBRATED_PITCH_RAD: float = -0.085
 PERIMETER_WHITE_MATTE_LUMA_MIN: float = 0.96
 PERIMETER_WHITE_MATTE_SAT_MAX: float = 0.05
 PERIMETER_OUTSIDE_W_CUTOFF: float = 0.02
@@ -178,6 +184,83 @@ def extend_flame_tensors_with_outer_anchors(
     )
     faces_ext = np.concatenate([faces, outer_bundle.anchor_faces], axis=0).astype(np.int32)
     return v_ext, expr_ext, pose_ext, jreg_ext, lbs_ext, faces_ext
+
+
+def calibrate_frontal_eyes_pose_from_trained_iris(
+    *,
+    local_xyz: NDArray[np.float32],
+    opacity: NDArray[np.float32],
+    dc: NDArray[np.float32],
+    binding: NDArray[np.int32],
+    v_shaped_fixed: NDArray[np.float32],
+    j_regressor: NDArray[np.float32],
+    lbs_weights: NDArray[np.float32],
+    base_faces: NDArray[np.int32],
+    canonical_translation: NDArray[np.float32],
+    fallback_eyes_pose: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    """Align both trained dark-iris centroids to straight-ahead eye contact for a level web camera.
+
+    Handheld phone recordings are often held slightly below eye level, causing ``median(eyes_pose)``
+    to pitch both eyeballs downward by 4-10 deg when played on a pitch=0 web camera. Measuring the
+    opacity-weighted dark-iris centroid directly on the exported eyeball splats (at ``eyes_pose=0``)
+    and solving per-eye pitch around FLAME ``+X`` aligns both eyes symmetrically to straight-ahead
+    eye contact without exposing lower sclera crescents.
+    """
+    n_base_faces = int(len(base_faces))
+    inner_mask = (binding >= 0) & (binding < n_base_faces)
+    if not np.any(inner_mask):
+        return fallback_eyes_pose.astype(np.float32).copy()
+
+    v_world0 = v_shaped_fixed.astype(np.float64) + canonical_translation.astype(np.float64).reshape(
+        1, 3
+    )
+    f_centers, f_mats, f_scales = compute_triangle_frames(v_world0, base_faces)
+    topo = resolve_topology_for_mesh(base_faces, lbs_weights.astype(np.float64))
+    joints = j_regressor.astype(np.float64) @ v_world0  # (5, 3): 3=left_eye, 4=right_eye
+
+    in_bind = binding[inner_mask]
+    is_eb = topo.eyeball_faces[in_bind]
+    if int(np.count_nonzero(is_eb)) < 16:
+        return fallback_eyes_pose.astype(np.float32).copy()
+
+    eb_bind = in_bind[is_eb]
+    eb_lxyz = (
+        local_xyz[inner_mask][is_eb].astype(np.float64)
+        * np.maximum(f_scales[eb_bind], 1e-5)[:, None]
+    )
+    eb_wxyz = f_centers[eb_bind] + np.einsum("nij,nj->ni", f_mats[eb_bind], eb_lxyz)
+    eb_op = opacity[inner_mask][is_eb].astype(np.float64)
+    eb_rgb = np.clip(0.5 + SH0_C0 * dc[inner_mask][is_eb].astype(np.float64), 0.0, 1.0)
+    eb_luma = 0.299 * eb_rgb[:, 0] + 0.587 * eb_rgb[:, 1] + 0.114 * eb_rgb[:, 2]
+
+    out_pose = fallback_eyes_pose.astype(np.float64).copy()
+    for eye_idx, joint_idx in ((0, 3), (3, 4)):
+        j_pos = joints[joint_idx]
+        rel = eb_wxyz - j_pos[None, :]
+        # Assign splats strictly to the closer eyeball joint (front hemisphere dark iris)
+        other_j = joints[4 if joint_idx == 3 else 3]
+        closer = np.linalg.norm(rel, axis=1) < np.linalg.norm(eb_wxyz - other_j[None, :], axis=1)
+        iris_m = closer & (rel[:, 2] > 0.004) & (eb_luma < 0.24) & (eb_op > 0.10)
+        if int(np.count_nonzero(iris_m)) < 8:
+            continue
+        w_m = eb_op[iris_m] * np.clip(0.28 - eb_luma[iris_m], 0.02, 0.28)
+        d_mean = np.average(rel[iris_m], axis=0, weights=w_m)
+        if d_mean[2] <= 1e-4:
+            continue
+        elev = float(np.arctan2(d_mean[1], d_mean[2]))
+        # Right-hand rule around +X rotates +Z -> -Y, so rx = elev - target_elev aligns to target.
+        rx = float(
+            np.clip(
+                elev - TARGET_STRAIGHT_GAZE_ELEV_RAD,
+                MIN_IRIS_CALIBRATED_PITCH_RAD,
+                MAX_IRIS_CALIBRATED_PITCH_RAD,
+            )
+        )
+        out_pose[eye_idx] = rx
+        out_pose[eye_idx + 1] = 0.0
+        out_pose[eye_idx + 2] = 0.0
+    return out_pose.astype(np.float32)
 
 
 def derive_subject_frontal_eyes_pose(
@@ -457,9 +540,12 @@ def harmonize_trained_inner_with_outer_shell(
         topo.eyeball_faces[binding] | topo.inner_mouth_faces[binding] | topo.teeth_faces[binding]
     )
 
-    # 1. Preserve trained central-face tangent & normal scales intact (only guard runaway outliers)
+    # 1. Preserve trained central-face tangent & normal scales intact (guard runaway outliers)
+    is_eyeball_b = topo.eyeball_faces[binding]
+    is_oral_b = topo.teeth_faces[binding] | topo.inner_mouth_faces[binding]
     world_sc = local_scale.astype(np.float64) * sf_inner[:, None].astype(np.float64)
     max_sc_m = np.where(is_eye_b, MAX_EXPORT_EYE_WORLD_SCALE_M, MAX_EXPORT_WORLD_SCALE_M)
+    max_sc_m = np.where(is_eyeball_b, MAX_EXPORT_EYEBALL_WORLD_SCALE_M, max_sc_m)
     world_sc = np.minimum(world_sc, max_sc_m[:, None])
     local_scale_out = (world_sc / sf_inner[:, None].astype(np.float64)).astype(np.float32)
 
@@ -467,10 +553,13 @@ def harmonize_trained_inner_with_outer_shell(
     max_out_n = np.where(
         is_eye_b, MAX_EXPORT_EYE_OUTWARD_NORMAL_M, MAX_EXPORT_SKIN_OUTWARD_NORMAL_M
     )
+    max_out_n = np.where(is_eyeball_b, MAX_EXPORT_EYEBALL_OUTWARD_NORMAL_M, max_out_n)
     min_in_n = np.where(is_eye_b, -0.0038, MAX_EXPORT_INWARD_NORMAL_M)
+    min_in_n = np.where(is_eyeball_b, -0.0014, min_in_n)
     metric_xyz[:, 1] = np.clip(metric_xyz[:, 1], min_in_n, max_out_n)
     tang_norm = np.hypot(metric_xyz[:, 0], metric_xyz[:, 2])
     max_tang = np.where(is_eye_b, 0.0045, MAX_EXPORT_TANGENTIAL_M)
+    max_tang = np.where(is_eyeball_b, 0.0035, max_tang)
     over_t = tang_norm > max_tang
     if np.any(over_t):
         t_shrink = max_tang[over_t] / np.maximum(tang_norm[over_t], 1e-7)
@@ -480,6 +569,18 @@ def harmonize_trained_inner_with_outer_shell(
     op_out = opacity.astype(np.float64).copy()
     dc_out = dc.astype(np.float32).copy()
     sh_out = sh_rest_cm.astype(np.float32).copy()
+
+    # Run v5.2: frontal-only oral cavity & teeth must not carry view-dependent SH2/SH3 blowups
+    # that flash or darken at oblique Yaw ±30..60° when the jaw opens wide.
+    if np.any(is_oral_b):
+        sh_3_15_oral = sh_out.reshape(-1, 3, 15)
+        sh_3_15_oral[is_oral_b, :, 3:] = 0.0
+        sh_3_15_oral[is_oral_b, :, :3] = np.clip(
+            sh_3_15_oral[is_oral_b, :, :3],
+            -MAX_EXPORT_ORAL_SH1_ABS,
+            MAX_EXPORT_ORAL_SH1_ABS,
+        )
+        sh_out = sh_3_15_oral.reshape(-1, 45).astype(np.float32)
 
     # 2. Partition-of-Unity perimeter taper, flush 3D manifold snap, & radiance harmonization
     if outer_bundle is not None and len(outer_bundle.outer_local_xyz) > 0:
@@ -909,8 +1010,27 @@ def export_web_bundle(
         ).astype(np.float32)
 
         drive_paths: dict[str, Path] = {}
-        frontal_eyes = derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=1)
+        fallback_frontal_eyes = derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=1)
+        frontal_eyes = calibrate_frontal_eyes_pose_from_trained_iris(
+            local_xyz=local_xyz,
+            opacity=opacity,
+            dc=dc,
+            binding=binding,
+            v_shaped_fixed=v_shaped_fixed,
+            j_regressor=j_regressor,
+            lbs_weights=lbs_weights,
+            base_faces=base_faces,
+            canonical_translation=t_orbit0,
+            fallback_eyes_pose=fallback_frontal_eyes,
+        )
+        print(
+            f"[export-web] calibrated straight-gaze eyes_pose="
+            f"{np.degrees(frontal_eyes[[0, 3]]).round(2).tolist()} deg "
+            f"(raw median={np.degrees(fallback_frontal_eyes[[0, 3]]).round(2).tolist()} deg)"
+        )
         neutral_row = derive_calm_frontal_neutral_row(all_118, t_orbit0, start_dynamic_ts=1)
+        n_expr_s = int(FlameTopologyConst.NUM_EXPR_PARAMS)
+        neutral_row[0, n_expr_s + 9 : n_expr_s + 15] = frontal_eyes
         neutral_path = paths.web_out_dir / "drive_neutral.bin"
         neutral_path.write_bytes(pack_drive_track_bytes(neutral_row))
         drive_paths["neutral"] = neutral_path

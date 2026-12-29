@@ -71,3 +71,33 @@ def test_v4_bundle_anchors_and_learnable_mask_on_live_assets(tmp_path: Path) -> 
     back = load_outer_shell_npz(out)
     np.testing.assert_array_equal(back.inner_anchor_weight, bundle.inner_anchor_weight)
     np.testing.assert_array_equal(back.learnable_face_mask, bundle.learnable_face_mask)
+    np.testing.assert_array_equal(back.eyeball_face_mask, bundle.eyeball_face_mask)
+    np.testing.assert_array_equal(back.eyelid_face_mask, bundle.eyelid_face_mask)
+    np.testing.assert_array_equal(back.teeth_face_mask, bundle.teeth_face_mask)
+    np.testing.assert_array_equal(back.lips_tight_face_mask, bundle.lips_tight_face_mask)
+
+    # Run v5.2 invariant: zero outer_shell face-core resurrection floaters (w_perim > 0.95)
+    from p1_training.outer_shell import derive_inner_face_anatomy, evaluate_inner_face_weight
+
+    anatomy = derive_inner_face_anatomy(
+        v_neutral_world=posed.astype(np.float64),
+        v_shaped=rig.v_shaped[:nv].astype(np.float64),
+        j_regressor=rig.j_regressor[:, :nv].astype(np.float64),
+        lbs_weights=rig.lbs_weights[:nv].astype(np.float64),
+        neutral_translation=drive[115:118].astype(np.float64),
+    )
+    w_perim_out = evaluate_inner_face_weight(bundle.outer_pos_up.astype(np.float64), anatomy)
+    assert int(np.count_nonzero(w_perim_out > 0.999)) == 0
+    # Zero frozen outer_shell splats inside the central mouth aperture
+    out_p = bundle.outer_pos_up.astype(np.float64)
+    in_mouth_box = (
+        (np.abs(out_p[:, 0] - anatomy.eye_mid[0]) < 0.032)
+        & (out_p[:, 1] > anatomy.chin_bottom_y + 0.014)
+        & (out_p[:, 1] < anatomy.eye_mid[1] - 0.054)
+        & (out_p[:, 2] > anatomy.nose_tip_z - 0.040)
+    )
+    assert int(np.count_nonzero(in_mouth_box)) == 0
+    # Eyelids are un-anchored (0.0) while static cheek/forehead skin remains 1.0
+    eyelid_inner = bundle.eyelid_face_mask[bundle.inner_binding]
+    assert bool(np.any(eyelid_inner))
+    assert float(np.max(bundle.inner_anchor_weight[eyelid_inner])) == 0.0

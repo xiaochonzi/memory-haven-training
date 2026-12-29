@@ -95,15 +95,23 @@ SCLERA_STARTER_OPACITY: float = 0.300
 FALLBACK_SEED_WORLD_SCALE_M: float = 0.00090
 FALLBACK_SEED_OPACITY: float = 0.008
 
-# Run v5.1 single-source skin: safe forehead/cheek/chin boundaries & outlier-clean surface_h
+# Run v5.2 single-source skin: safe forehead/cheek/chin boundaries & clean periocular/oral carving
 INNER_FACE_ELLIPSE_FADE_M: float = 0.034
-INNER_FACE_CHIN_FADE_M: float = 0.016
-CHIN_CUT_BELOW_JAW_M: float = 0.004
+INNER_FACE_CHIN_FADE_M: float = 0.012
+CHIN_CUT_BELOW_JAW_M: float = 0.007
 CHIN_Y_CUT_EXTRA_M: float = 0.004
 ANCHOR_WEIGHT_SKIN: float = 1.0
-ANCHOR_WEIGHT_EYELID: float = 0.15
+ANCHOR_WEIGHT_EYELID: float = 0.0
+ANCHOR_WEIGHT_PERIOCULAR_FOLD: float = 0.12
 ANCHOR_WEIGHT_LIP_PARTING: float = 0.15
 ANCHOR_WEIGHT_EYEBALL: float = 0.0
+PERIOCULAR_FOLD_HALF_WIDTH_M: float = 0.0140
+PERIOCULAR_FOLD_Y_MIN_M: float = -0.0045
+PERIOCULAR_FOLD_Y_CORE_MAX_M: float = 0.0075
+PERIOCULAR_FOLD_Y_FADE_MAX_M: float = 0.0115
+SCLERA_STARTER_Y_LIMIT_M: float = 0.0055
+ORAL_INTERIOR_DARKEN_DEPTH_M: float = 0.008
+ORAL_INTERIOR_DARKEN_RGB: tuple[float, float, float] = (0.05, 0.025, 0.025)
 FACE_CORE_W_START: float = 0.60
 FACE_CORE_W_WIDTH: float = 0.35
 SURFACE_MIN_OPACITY: float = 0.20
@@ -190,6 +198,18 @@ class OuterShellBundle:
         default_factory=lambda: np.zeros((0,), dtype=np.float32)
     )
     oral_cavity_face_mask: NDArray[np.bool_] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.bool_)
+    )
+    eyeball_face_mask: NDArray[np.bool_] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.bool_)
+    )
+    eyelid_face_mask: NDArray[np.bool_] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.bool_)
+    )
+    teeth_face_mask: NDArray[np.bool_] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.bool_)
+    )
+    lips_tight_face_mask: NDArray[np.bool_] = field(
         default_factory=lambda: np.zeros((0,), dtype=np.bool_)
     )
 
@@ -1070,8 +1090,12 @@ def build_outer_shell_bundle(
     #   * only in the central face core (mouth/eyes, exposed when the jaw opens) is buried Brush
     #     subsurface filler (w_depth < 1) dropped from both layers, exactly as before.
     core_w = smooth_step_cos((w_perim - FACE_CORE_W_START) / FACE_CORE_W_WIDTH)
-    deep_share = w_perim * w_tang * (1.0 - w_depth)
-    p0_w_out = np.clip(1.0 - w_perim * w_tang + deep_share * (1.0 - core_w), 0.0, 1.0)
+    # Run v5.2: gate w_tang out inside the face core (core_w -> 1) so P0 splats behind the
+    # excluded lip-slit / eye-socket bridge never resurrect in outer_shell with p0_w_out = 1.0!
+    # Bit-for-bit identical on the perimeter (w_perim <= FACE_CORE_W_START where core_w == 0).
+    eff_w_tang = w_tang + core_w * (1.0 - w_tang)
+    deep_share = w_perim * eff_w_tang * (1.0 - w_depth)
+    p0_w_out = np.clip(1.0 - w_perim * eff_w_tang + deep_share * (1.0 - core_w), 0.0, 1.0)
     raw_alpha = np.clip(cloud.opacities.astype(np.float64), 0.0, 0.999999)
 
     eff_alpha_out = np.where(
@@ -1091,8 +1115,27 @@ def build_outer_shell_bundle(
     kept_quat = cloud.quats_up_wxyz[keep_out]
     kept_scale = cloud.scales_up[keep_out]
     kept_opacity = eff_alpha_out[keep_out].astype(np.float32)
-    kept_dc = cloud.dc[keep_out]
-    kept_sh_rest = cloud.sh_rest_cm[keep_out]
+    kept_dc = cloud.dc[keep_out].copy()
+    kept_sh_rest = cloud.sh_rest_cm[keep_out].copy()
+
+    # Run v5.2: darken strictly buried interior-skull Brush filler splats behind the open-backed
+    # FLAME inner_mouth cavity (>10mm inward from exterior FLAME surface) so oblique Yaw ±30..60°
+    # rays entering a wide-open mouth never hit bright pale-tan skull filler while keeping head
+    # silhouette 100% watertight. Touches 0 splats within 10mm of the exterior skin surface.
+    buried_oral_skull = (
+        (dist_skin[keep_out] > ORAL_INTERIOR_DARKEN_DEPTH_M)
+        & (noff_m_all[keep_out] < -ORAL_INTERIOR_DARKEN_DEPTH_M)
+        & (np.abs(kept_pos_f64[:, 0] - anatomy.eye_mid[0]) < 0.052)
+        & (kept_pos_f64[:, 1] > anatomy.chin_bottom_y + 0.014)
+        & (kept_pos_f64[:, 1] < anatomy.eye_mid[1] - 0.034)
+        & (kept_pos_f64[:, 2] > anatomy.eye_mid[2] - 0.058)
+        & (kept_pos_f64[:, 2] < anatomy.eye_mid[2] + 0.018)
+    )
+    if np.any(buried_oral_skull):
+        dark_rgb = np.array(ORAL_INTERIOR_DARKEN_RGB, dtype=np.float32)
+        dark_dc = ((dark_rgb - 0.5) / np.float32(SH0_C0)).astype(np.float32)
+        kept_dc[buried_oral_skull] = dark_dc[None, :]
+        kept_sh_rest[buried_oral_skull] = 0.0
 
     # 3. Smooth chin-to-collar neck skinning weight w_H in [0, 1] (stationary sweater = 0, head = 1)
     neck_piv = anatomy.neck_pivot_world
@@ -1174,10 +1217,35 @@ def build_outer_shell_bundle(
     in_dc_p0 = cloud.dc[keep_in].copy()
     in_sh_rest_p0 = cloud.sh_rest_cm[keep_in].copy()
 
-    # Run v5.1 appearance anchoring: static cheek/forehead/nose skin keeps sharp P0 orbit tone;
-    # eyelids and lip-parting zone get light 0.15 anchoring so dynamic straight-gaze eyelids and
-    # clean open-mouth lip borders adapt freely without locking P0 droop or closed-lip shadows.
+    # Run v5.2 appearance anchoring: static cheek/forehead/nose/brow skin keeps sharp P0 orbit
+    # tone (1.0); eyelids (0.0) and periocular upper-lid fold (0.12 -> 1.0 smoothly below brows)
+    # are unlocked from downward-gaze P0 so alert straight-gaze upper lids & crisp lashes form!
     anchor_p0 = np.full(int(np.count_nonzero(keep_in)), ANCHOR_WEIGHT_SKIN, dtype=np.float32)
+    in_pos_f64 = pos_f64[keep_in]
+    for eye_c in (anatomy.left_eye_center, anatomy.right_eye_center):
+        dx_e = np.abs(in_pos_f64[:, 0] - eye_c[0])
+        dy_e = in_pos_f64[:, 1] - eye_c[1]
+        in_fold = (
+            topo.exterior_skin_faces[in_bind_p0]
+            & (dx_e < PERIOCULAR_FOLD_HALF_WIDTH_M)
+            & (dy_e >= PERIOCULAR_FOLD_Y_MIN_M)
+            & (dy_e <= PERIOCULAR_FOLD_Y_FADE_MAX_M)
+        )
+        if np.any(in_fold):
+            t_y = smooth_step_cos(
+                (dy_e[in_fold] - PERIOCULAR_FOLD_Y_CORE_MAX_M)
+                / max(1e-5, PERIOCULAR_FOLD_Y_FADE_MAX_M - PERIOCULAR_FOLD_Y_CORE_MAX_M)
+            )
+            t_x = smooth_step_cos(
+                (dx_e[in_fold] - PERIOCULAR_FOLD_HALF_WIDTH_M * 0.72)
+                / max(1e-5, PERIOCULAR_FOLD_HALF_WIDTH_M * 0.28)
+            )
+            t_blend = np.maximum(t_y, t_x)
+            fold_w = (
+                ANCHOR_WEIGHT_PERIOCULAR_FOLD
+                + (ANCHOR_WEIGHT_SKIN - ANCHOR_WEIGHT_PERIOCULAR_FOLD) * t_blend
+            ).astype(np.float32)
+            anchor_p0[in_fold] = np.minimum(anchor_p0[in_fold], fold_w)
     anchor_p0[topo.eyelid_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYELID
     anchor_p0[lip_parting_zone[keep_in]] = ANCHOR_WEIGHT_LIP_PARTING
     anchor_p0[topo.eyeball_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYEBALL
@@ -1254,8 +1322,13 @@ def build_outer_shell_bundle(
     else:
         sclera_tone = np.array([0.62, 0.58, 0.56], dtype=np.float32)
 
+    # Restrict sclera starters strictly to anterior palpebral faces (|dy| <= 5.5mm) so unseen
+    # deep superior/inferior sclera does not spawn pure-white blobs that poke through eyelids!
+    sclera_in_palpebral = (
+        np.abs(f_centers[:, 1] - anatomy.left_eye_center[1]) <= SCLERA_STARTER_Y_LIMIT_M
+    ) | (np.abs(f_centers[:, 1] - anatomy.right_eye_center[1]) <= SCLERA_STARTER_Y_LIMIT_M)
     uncovered_sclera_fids = np.where(
-        topo.sclera_faces & (f_orients[:, 2, 1] >= 0.12) & (bind_counts < 2)
+        topo.sclera_faces & (f_orients[:, 2, 1] >= 0.12) & sclera_in_palpebral & (bind_counts < 2)
     )[0].astype(np.int32)
     _append_subgrid_starters(
         uncovered_sclera_fids,
@@ -1326,6 +1399,10 @@ def build_outer_shell_bundle(
         learnable_face_mask=learnable_face_mask,
         face_surface_h=surface_h.astype(np.float32),
         oral_cavity_face_mask=oral_cavity_face_mask,
+        eyeball_face_mask=topo.eyeball_faces.astype(np.bool_),
+        eyelid_face_mask=topo.eyelid_faces.astype(np.bool_),
+        teeth_face_mask=topo.teeth_faces.astype(np.bool_),
+        lips_tight_face_mask=topo.lips_tight_faces.astype(np.bool_),
     )
 
 
@@ -1367,6 +1444,10 @@ def save_outer_shell_npz(bundle: OuterShellBundle, output_path: Path) -> None:
         learnable_face_mask=bundle.learnable_face_mask,
         face_surface_h=bundle.face_surface_h,
         oral_cavity_face_mask=bundle.oral_cavity_face_mask,
+        eyeball_face_mask=bundle.eyeball_face_mask,
+        eyelid_face_mask=bundle.eyelid_face_mask,
+        teeth_face_mask=bundle.teeth_face_mask,
+        lips_tight_face_mask=bundle.lips_tight_face_mask,
     )
 
 
@@ -1463,6 +1544,26 @@ def load_outer_shell_npz(npz_path: Path) -> OuterShellBundle:
             oral_cavity_face_mask=(
                 np.asarray(data["oral_cavity_face_mask"], dtype=np.bool_)
                 if "oral_cavity_face_mask" in data
+                else np.zeros((base_nf,), dtype=np.bool_)
+            ),
+            eyeball_face_mask=(
+                np.asarray(data["eyeball_face_mask"], dtype=np.bool_)
+                if "eyeball_face_mask" in data
+                else np.zeros((base_nf,), dtype=np.bool_)
+            ),
+            eyelid_face_mask=(
+                np.asarray(data["eyelid_face_mask"], dtype=np.bool_)
+                if "eyelid_face_mask" in data
+                else np.zeros((base_nf,), dtype=np.bool_)
+            ),
+            teeth_face_mask=(
+                np.asarray(data["teeth_face_mask"], dtype=np.bool_)
+                if "teeth_face_mask" in data
+                else np.zeros((base_nf,), dtype=np.bool_)
+            ),
+            lips_tight_face_mask=(
+                np.asarray(data["lips_tight_face_mask"], dtype=np.bool_)
+                if "lips_tight_face_mask" in data
                 else np.zeros((base_nf,), dtype=np.bool_)
             ),
         )

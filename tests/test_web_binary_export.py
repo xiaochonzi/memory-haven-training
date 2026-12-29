@@ -12,6 +12,8 @@ from p1_training.export_web import (
     MAX_EYES_POSE_RAD,
     MAX_NECK_NOD_RAD,
     NEUTRAL_CALM_EXPR_BLEND,
+    TARGET_STRAIGHT_GAZE_ELEV_RAD,
+    calibrate_frontal_eyes_pose_from_trained_iris,
     derive_calm_frontal_neutral_row,
     derive_subject_frontal_eyes_pose,
     harmonize_trained_inner_with_outer_shell,
@@ -196,3 +198,61 @@ def test_harmonize_trained_inner_preserves_central_skin_watertightness() -> None
     assert len(out_xyz) == 2
     assert float(out_op[0]) > 0.90
     assert float(np.max(out_sc) * 0.01) <= MAX_EXPORT_WORLD_SCALE_M + 1e-6
+
+
+def test_calibrate_frontal_eyes_pose_aligns_downward_iris_upward() -> None:
+    """Downward-pitched trained irises must receive negative +X rotation to lift straight ahead."""
+    v_shaped = np.array(
+        [
+            [0.030, 0.020, 0.020],
+            [0.035, 0.020, 0.020],
+            [0.030, 0.025, 0.020],
+            [-0.030, 0.020, 0.020],
+            [-0.025, 0.020, 0.020],
+            [-0.030, 0.025, 0.020],
+        ],
+        dtype=np.float32,
+    )
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    j_reg = np.zeros((5, 6), dtype=np.float32)
+    j_reg[3, 0] = 1.0
+    j_reg[4, 3] = 1.0
+    lbs = np.zeros((6, 5), dtype=np.float32)
+    lbs[:3, 3] = 1.0
+    lbs[3:, 4] = 1.0
+
+    from p1_training.outer_shell import SH0_C0, compute_triangle_frames
+
+    f_c, f_m, f_s = compute_triangle_frames(v_shaped.astype(np.float64), faces)
+    r_eye = 0.013
+    elev_l, elev_r = -0.075, +0.035
+    p_l = v_shaped[0].astype(np.float64) + np.array(
+        [0.0, r_eye * np.sin(elev_l), r_eye * np.cos(elev_l)]
+    )
+    p_r = v_shaped[3].astype(np.float64) + np.array(
+        [0.0, r_eye * np.sin(elev_r), r_eye * np.cos(elev_r)]
+    )
+    lxyz_l = (f_m[0].T @ (p_l - f_c[0])) / f_s[0]
+    lxyz_r = (f_m[1].T @ (p_r - f_c[1])) / f_s[1]
+    local_xyz = np.vstack([np.tile(lxyz_l, (12, 1)), np.tile(lxyz_r, (12, 1))]).astype(np.float32)
+    binding = np.array([0] * 12 + [1] * 12, dtype=np.int32)
+    opacity = np.full(24, 0.85, dtype=np.float32)
+    dark_dc = np.full((24, 3), (0.08 - 0.5) / SH0_C0, dtype=np.float32)
+    fallback = np.array([0.09, 0.0, 0.0, 0.09, 0.0, 0.0], dtype=np.float32)
+
+    pose = calibrate_frontal_eyes_pose_from_trained_iris(
+        local_xyz=local_xyz,
+        opacity=opacity,
+        dc=dark_dc,
+        binding=binding,
+        v_shaped_fixed=v_shaped,
+        j_regressor=j_reg,
+        lbs_weights=lbs,
+        base_faces=faces,
+        canonical_translation=np.zeros(3, dtype=np.float32),
+        fallback_eyes_pose=fallback,
+    )
+    np.testing.assert_allclose(pose[0], elev_l - TARGET_STRAIGHT_GAZE_ELEV_RAD, atol=1e-4)
+    np.testing.assert_allclose(pose[3], elev_r - TARGET_STRAIGHT_GAZE_ELEV_RAD, atol=1e-4)
+    assert pose[0] < 0.0
+    assert pose[3] > 0.0
