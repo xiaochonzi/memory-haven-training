@@ -94,18 +94,19 @@ SCLERA_STARTER_WORLD_SCALE_M: float = 0.00085
 SCLERA_STARTER_OPACITY: float = 0.300
 FALLBACK_SEED_WORLD_SCALE_M: float = 0.00090
 FALLBACK_SEED_OPACITY: float = 0.008
+FALLBACK_SKIN_SEED_OPACITY: float = 0.001
 
-# Run v6.0 GNM-parity single-source skin: keep 1.0 appearance anchoring on the seam perimeter
-# (w_perim <= 0.72) while smoothly tapering to 0.06 in the central face core (w_perim >= 0.88) so
+# Run v6.1 GNM-parity single-source skin: keep 1.0 appearance anchoring on the seam perimeter
+# (w_perim <= 0.78) while smoothly tapering to 0.095 in the central face core (w_perim >= 0.90) so
 # pores, brows, nostrils, and nose-tip gloss break past P0 Brush's 51.7%-sharpness ceiling!
 INNER_FACE_ELLIPSE_FADE_M: float = 0.034
 INNER_FACE_CHIN_FADE_M: float = 0.016
 CHIN_CUT_BELOW_JAW_M: float = 0.004
 CHIN_Y_CUT_EXTRA_M: float = 0.004
 ANCHOR_WEIGHT_SKIN: float = 1.0
-ANCHOR_WEIGHT_CORE_SKIN: float = 0.06
-ANCHOR_CORE_W_START: float = 0.72
-ANCHOR_CORE_W_END: float = 0.88
+ANCHOR_WEIGHT_CORE_SKIN: float = 0.095
+ANCHOR_CORE_W_START: float = 0.78
+ANCHOR_CORE_W_END: float = 0.90
 ANCHOR_WEIGHT_EYELID: float = 0.25
 ANCHOR_WEIGHT_LIP_PARTING: float = 0.15
 ANCHOR_WEIGHT_EYEBALL: float = 0.0
@@ -971,7 +972,7 @@ def build_outer_shell_bundle(
     front_skin_cand = (
         (face_max_w >= MIN_ACTIVE_FACE_VERTEX_WEIGHT)
         & topo.exterior_skin_faces
-        & (f_orients[:, 2, 1] >= 0.06)
+        & (f_orients[:, 2, 1] >= -0.15)
     )
     pos_f64 = cloud.positions_up.astype(np.float64)
     stomion_coeffs = detect_p0_lip_stomion_curve(
@@ -1342,6 +1343,20 @@ def build_outer_shell_bundle(
         oral_dc = (
             (np.array([0.22, 0.12, 0.12], dtype=np.float32) - 0.5) / np.float32(SH0_C0)
         ).reshape(1, 3)
+        p0_skin_m = topo.exterior_skin_faces[in_bind_p0]
+        if int(np.sum(p0_skin_m)) >= 8:
+            skin_dc = np.median(in_dc_p0[p0_skin_m], axis=0).astype(np.float32).reshape(1, 3)
+        else:
+            skin_dc = (
+                (np.array([0.66, 0.52, 0.44], dtype=np.float32) - 0.5) / np.float32(SH0_C0)
+            ).reshape(1, 3)
+        is_u_skin = topo.exterior_skin_faces[uncovered_fids]
+        u_dc = np.where(is_u_skin[:, None], skin_dc, oral_dc).astype(np.float32)
+        u_op = np.where(is_u_skin, FALLBACK_SKIN_SEED_OPACITY, FALLBACK_SEED_OPACITY).astype(
+            np.float32
+        )
+        u_anchor = np.where(is_u_skin, ANCHOR_WEIGHT_SKIN, 0.0).astype(np.float32)
+        u_anchor[topo.eyelid_faces[uncovered_fids]] = ANCHOR_WEIGHT_EYELID
         seed_xyz_list.append(np.zeros((n_u, 3), dtype=np.float32))
         seed_rot_list.append(
             np.broadcast_to(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_u, 4)).copy()
@@ -1349,12 +1364,12 @@ def build_outer_shell_bundle(
         seed_scale_list.append(
             np.repeat((FALLBACK_SEED_WORLD_SCALE_M / sf_u)[:, None], 3, axis=1).astype(np.float32)
         )
-        seed_op_list.append(np.full(n_u, FALLBACK_SEED_OPACITY, dtype=np.float32))
-        seed_dc_list.append(np.broadcast_to(oral_dc, (n_u, 3)).copy())
+        seed_op_list.append(u_op)
+        seed_dc_list.append(u_dc)
         seed_rest_list.append(np.zeros((n_u, 45), dtype=np.float32))
         seed_bind_list.append(uncovered_fids)
-        anchor_list.append(np.zeros(n_u, dtype=np.float32))
-        surfel_list.append(np.zeros(n_u, dtype=np.float32))
+        anchor_list.append(u_anchor)
+        surfel_list.append(u_anchor.copy())
 
     learnable_face_mask = (
         topo.eyeball_faces | topo.inner_mouth_faces | topo.teeth_faces | topo.aperture_faces

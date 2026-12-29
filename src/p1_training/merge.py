@@ -59,7 +59,7 @@ UPRIGHT_CANONICAL_WORLD_FRAME = "upright_canonical_flame"
 UPRIGHT_WORLD_FLIP: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 OPENGL_TO_OPENCV_CAM: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
-SKIN_GAIN_MIN: float = 0.90
+SKIN_GAIN_MIN: float = 0.84
 SKIN_GAIN_MAX: float = 1.10
 # Run v6.0 surgical eye-socket split: keep orbit iris cutout strictly inside the corneal fissure
 # (±7.2mm x ±4.6mm, NEVER overlapping the upper eyelid crease!) so multi-view orbit keeps 100%
@@ -726,13 +726,12 @@ def merge_orbit_and_dynamic_takes(
         & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) + 0.010)
         & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.048)
     )[0]
-    # Run v6.0 exact topological mouth_vert_idx (lips_tight + inner_mouth + teeth ONLY) so
-    # mouth_ellipse NEVER overlaps the philtrum, upper-lip mole, or nostrils!
-    topo_merge = resolve_topology_for_mesh(faces_np, lbs_np.astype(np.float64))
-    mouth_face_mask = (
-        topo_merge.lips_tight_faces | topo_merge.inner_mouth_faces | topo_merge.teeth_faces
+    # Run v6.1 vermilion-only mouth_vert_idx: restrict strictly to the 30 exterior lip border
+    # vertices (dy in [-79.1, -58.5]mm) instead of teeth/inner_mouth/lips_tight (which reached up
+    # to -53.3mm behind the upper-lip mole and down to -89.4mm onto the chin!).
+    mouth_vert_idx = np.unique(
+        np.array([*LIP_OUTSIDE_RING_UPPER_VIDS, *LIP_OUTSIDE_RING_LOWER_VIDS], dtype=np.intp)
     )
-    mouth_vert_idx = np.unique(faces_np[mouth_face_mask].ravel()).astype(np.intp)
     le_mask = lbs_np[:, 3] > 0.5
     re_mask = lbs_np[:, 4] > 0.5
 
@@ -919,7 +918,7 @@ def merge_orbit_and_dynamic_takes(
                     )
         if iris_softboxes:
             roi_meta["orbit_iris_softboxes"] = iris_softboxes
-        if cam_pos[2] > 0.14 and len(seam_vert_idx) > 0:
+        if cam_pos[2] > 0.02 and len(seam_vert_idx) > 0:
             su, sv, sz, _ = project_points_centered(
                 verts_orbit[seam_vert_idx], canon_c2w, fovx_i, width_i, height_i
             )
@@ -1353,17 +1352,17 @@ def merge_orbit_and_dynamic_takes(
                     mu_v, mv_v = mu[valid_m], mv[valid_m]
                     mcx = 0.5 * (float(np.min(mu_v)) + float(np.max(mu_v)))
                     mcy = 0.5 * (float(np.min(mv_v)) + float(np.max(mv_v)))
-                    # Tight lip-only padding (+4px) so dynamic mouth supervision stops strictly at
-                    # the vermilion lip border and NEVER smears the philtrum mole or nostrils!
-                    mrx = max(14.0, 0.52 * (float(np.max(mu_v)) - float(np.min(mu_v))) + 4.0)
-                    mry = max(12.0, 0.52 * (float(np.max(mv_v)) - float(np.min(mv_v))) + 4.0)
+                    # Tight vermilion-only padding so dynamic mouth supervision stops strictly at
+                    # the lip border and NEVER darkens the philtrum mole or under-lip chin!
+                    mrx = max(12.0, 0.50 * (float(np.max(mu_v)) - float(np.min(mu_v))) + 2.0)
+                    mry = max(10.0, 0.48 * (float(np.max(mv_v)) - float(np.min(mv_v))) + 1.5)
                     roi_meta_dyn["mouth_ellipse"] = [
                         round(mcx, 2),
                         round(mcy, 2),
                         round(mrx, 2),
                         round(mry, 2),
                     ]
-                    mbox = _bbox_from_2d(mu_v, mv_v, w_d, h_d, pad_px=10)
+                    mbox = _bbox_from_2d(mu_v, mv_v, w_d, h_d, pad_px=4)
                     if mbox is not None:
                         roi_meta_dyn["mouth_box"] = mbox
 

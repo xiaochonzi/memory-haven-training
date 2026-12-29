@@ -72,9 +72,9 @@ MIN_FRONTAL_GAZE_PITCH_RAD: float = -0.040
 NEUTRAL_CALM_EXPR_BLEND: float = 0.35
 MAX_EXPORT_SH_REST_ABS: float = 0.35
 MAX_EXPORT_EYEBALL_SH_REST_ABS: float = 0.55
-# Frontal SH2 (k5 @ dir=[0,0,-1]) & SH3 (k11 @ dir=[0,0,-1]) constants for energy-preserving fold
-FRONTAL_SH2_K5: float = 0.6307831305050401
-FRONTAL_SH3_K11: float = -0.7463526651802308
+CORE_SKIN_SH_HIGH_KEEP: float = 0.70
+PERIMETER_POU_MAX_W: float = 0.75
+PERIMETER_POU_ALPHA_CAP: float = 0.92
 
 
 def pack_flame_model_bytes(
@@ -617,37 +617,33 @@ def harmonize_trained_inner_with_outer_shell(
         )
         op_out[is_pure_white_bg_leak] = 0.0
 
-        # Single-attenuation Partition of Unity: train.py already co-rasterizes inner splats
-        # against frozen outer_shell (1 - w_in) under alpha + RGB loss, so inner seam opacity
-        # already converged to ~w_in. Only taper runaway splats beyond w_in <= 0.02 instead of
-        # re-multiplying by w_in^0.85 (which created a -22.3% optical-depth trough!).
+        # Single-attenuation Partition of Unity + upper-bound ceiling on exterior seam skin
+        # (w_in < 0.75): healthy seam splats pass untouched, while any outlier splat at w_in < 0.55
+        # is mathematically barred from hitting op=1.0 and occluding clean outer_shell skin!
         outside_fade = np.clip(w_in / PERIMETER_OUTSIDE_W_CUTOFF, 0.0, 1.0)
         op_out = np.where(w_in < PERIMETER_OUTSIDE_W_CUTOFF, op_out * outside_fade, op_out)
+        seam_pou_mask = is_ext_skin & (w_in < PERIMETER_POU_MAX_W)
+        if np.any(seam_pou_mask):
+            max_pou_op = 1.0 - np.power(
+                1.0 - PERIMETER_POU_ALPHA_CAP, np.clip(w_in[seam_pou_mask], 0.0, 1.0)
+            )
+            op_out[seam_pou_mask] = np.minimum(op_out[seam_pou_mask], max_pou_op.astype(np.float32))
 
-        # Run v6.0 energy-preserving perimeter SH1 parity:
-        # Keep 100% of trained SH2/SH3 across the central face (w_in >= 0.80) so nose-tip, cheek,
-        # and brow specular micro-contrast survive intact (+30 dB vs Run v5.1's * 0.25 bug!).
-        # Only taper SH2/SH3 on the seam perimeter (w_in < 0.80), folding the attenuated frontal
-        # SH2/SH3 radiance delta cleanly into dc so the perimeter has zero brightness step!
+        # Run v6.1 spherical-mean-preserving SH2/SH3 taper:
+        # Because SH l>=1 is zero-mean over the sphere, DC is already the spherical mean — NEVER
+        # fold frontal (0,0,-1) SH2/SH3 into DC (which baked -0.05 frontal limb shadows onto side
+        # cheeks!). Smoothly taper SH2/SH3 from 0.0 at the seam (w_in <= 0.35) to 0.70 in the
+        # central face core (w_in >= 0.80) so nose/cheek speculars stay natural without bowls!
         perim_skin_sh = (
             is_ext_skin & (~topo.eyelid_faces[binding]) & (~topo.lips_tight_faces[binding])
         )
         if np.any(perim_skin_sh):
             sh_3_15_p = sh_out.reshape(-1, 3, 15)
-            sh_high_keep = np.clip((w_in - 0.35) / 0.45, 0.0, 1.0)
-            drop_mask = perim_skin_sh & (sh_high_keep < 0.999)
-            if np.any(drop_mask):
-                drop_frac = (1.0 - sh_high_keep[drop_mask]).astype(np.float64)[:, None]
-                # Frontal viewer direction (0, 0, -1): only k5 (idx 5) and k11 (idx 11) are non-zero
-                delta_rgb = drop_frac * (
-                    FRONTAL_SH2_K5 * sh_3_15_p[drop_mask, :, 5].astype(np.float64)
-                    + FRONTAL_SH3_K11 * sh_3_15_p[drop_mask, :, 11].astype(np.float64)
-                )
-                dc_out[drop_mask] = (dc_out[drop_mask] + delta_rgb / SH0_C0).astype(np.float32)
-                sh_3_15_p[drop_mask, :, 3:] *= sh_high_keep[drop_mask, None, None].astype(
-                    np.float32
-                )
-                sh_out = sh_3_15_p.reshape(-1, 45).astype(np.float32)
+            sh_high_keep = CORE_SKIN_SH_HIGH_KEEP * np.clip((w_in - 0.35) / 0.45, 0.0, 1.0)
+            sh_3_15_p[perim_skin_sh, :, 3:] *= sh_high_keep[perim_skin_sh, None, None].astype(
+                np.float32
+            )
+            sh_out = sh_3_15_p.reshape(-1, 45).astype(np.float32)
 
         # Reconstruct neutral world positions of P0 outer_shell splats
         v_ext_0, _, _, _, _, faces_ext_0 = extend_flame_tensors_with_outer_anchors(

@@ -45,17 +45,17 @@ class SequenceLightingAdapter(nn.Module):
     ) -> torch.Tensor:
         if take_index <= 0 or take_index >= int(self.delta_color.shape[0]):
             return raw_rgb
-        dc = 0.22 * torch.tanh(self.delta_color[take_index])
-        cb = 0.10 * torch.tanh(self.color_bias[take_index])
-        nl = 0.26 * torch.tanh(self.normal_light[take_index])
+        dc = 0.12 * torch.tanh(self.delta_color[take_index])
+        cb = 0.05 * torch.tanh(self.color_bias[take_index])
+        nl = 0.12 * torch.tanh(self.normal_light[take_index])
         mat = torch.eye(3, device=raw_rgb.device, dtype=raw_rgb.dtype) + dc
-        shade = (1.0 + (splat_normals @ nl)).clamp(0.74, 1.26).unsqueeze(1)
+        shade = (1.0 + (splat_normals @ nl)).clamp(0.86, 1.14).unsqueeze(1)
         return ((raw_rgb @ mat.T) * shade + cb.unsqueeze(0)).clamp_min(0.0)
 
     def regularization_loss(self, take_index: int) -> torch.Tensor:
         if take_index <= 0 or take_index >= int(self.delta_color.shape[0]):
             return self.delta_color.new_zeros(())
-        return 1e-2 * (
+        return 5e-2 * (
             self.delta_color[take_index].pow(2).mean()
             + self.color_bias[take_index].pow(2).mean()
             + self.normal_light[take_index].pow(2).mean()

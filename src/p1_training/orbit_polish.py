@@ -31,8 +31,8 @@ ORBIT_EYE_LEVEL_MAX_ELEV_DEG: float = 16.0
 ORBIT_CREVICE_FULL_ELEV_DEG: float = 28.0
 ORBIT_CREVICE_MIN_SKIN_WEIGHT: float = 0.20
 
-ORBIT_SAMPLE_WEIGHT_FRONTAL_EYE: float = 2.60
-ORBIT_SAMPLE_WEIGHT_LATERAL_EYE: float = 0.85
+ORBIT_SAMPLE_WEIGHT_FRONTAL_EYE: float = 2.20
+ORBIT_SAMPLE_WEIGHT_LATERAL_EYE: float = 1.70
 ORBIT_SAMPLE_WEIGHT_BACK_EYE: float = 0.08
 ORBIT_SAMPLE_WEIGHT_CREVICE: float = 0.28
 FRONTAL_AZIMUTH_BOOST_MAX_DEG: float = 55.0
@@ -594,7 +594,7 @@ def polish_orbit_cameras_and_exposures(
     # 0. Measure physical-scale normalized facial optical sharpness across frontal eye-level views
     # so blurry/motion-shaken orbit frames stop low-pass diluting razor-sharp 5.3 px/mm closeups!
     raw_lap_vars: list[float] = [0.0] * n_views
-    frontal_eye_indices = [i for i in range(n_views) if is_eye_list[i] and abs(azimuths[i]) <= 65.0]
+    frontal_eye_indices = [i for i in range(n_views) if is_eye_list[i] and abs(azimuths[i]) <= 85.0]
     for i in frontal_eye_indices:
         im_g = (
             0.299 * imgs_f64[i][:, :, 0]
@@ -641,7 +641,7 @@ def polish_orbit_cameras_and_exposures(
             s_norm = float(np.clip((raw_lap_vars[i] - p15) / span, 0.15, 1.0))
             sharpness_scores[i] = s_norm
             res_boost = float(np.clip(px_per_mm_list[i] / 3.8, 0.80, 1.35))
-            sample_weights[i] *= (0.30 + 1.15 * s_norm) * res_boost
+            sample_weights[i] *= (0.55 + 0.70 * s_norm) * res_boost
 
     # 1. Select canonical frontal eye-level anchor view (closest to az=0, el=0, preferring sharp)
     eye_candidates = [i for i, ok in enumerate(is_eye_list) if ok]

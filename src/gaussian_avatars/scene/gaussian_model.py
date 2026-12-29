@@ -393,12 +393,26 @@ class GaussianModel:
 
     def _aux_append(self, selected_mask, repeat=1, relax_core_anchor=False):
         """Append aux rows of ``selected_mask`` points (repeated ``repeat`` times)."""
+        anchor_sel = (
+            self.point_aux["anchor_w"][selected_mask]
+            if "anchor_w" in self.point_aux
+            else None
+        )
         for key, val in list(self.point_aux.items()):
             new_rows = val[selected_mask]
             if relax_core_anchor and key == "anchor_w":
-                # Free newly split core-face pore/brow/nostril splats from parent P0 average drag
-                # while keeping seam-perimeter splats (anchor_w >= 0.5) 100% locked!
-                new_rows = torch.where(new_rows < 0.5, new_rows * 0.5, new_rows)
+                # Gently relax split core-face pore/brow splats with a 0.05 floor (prevents
+                # repeated 0.5^k decay down to 0.015) while keeping seam splats (>=0.5) locked!
+                new_rows = torch.where(
+                    new_rows < 0.5, torch.clamp_min(new_rows * 0.65, 0.05), new_rows
+                )
+            elif relax_core_anchor and key == "anchor_op" and repeat > 1 and anchor_sel is not None:
+                # Preserve optical depth when an anchored seam splat splits into `repeat` children
+                # instead of duplicating its full anchor opacity target!
+                halved_op = 1.0 - torch.pow(
+                    (1.0 - new_rows.clamp(0.0, 0.995)), 1.0 / float(repeat)
+                )
+                new_rows = torch.where(anchor_sel >= 0.5, halved_op, new_rows)
             if repeat > 1:
                 new_rows = new_rows.repeat(repeat, *([1] * (val.dim() - 1)))
             self.point_aux[key] = torch.cat((val, new_rows), dim=0)

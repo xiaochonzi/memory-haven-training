@@ -53,12 +53,15 @@ ORBIT_IRIS_SOFT_FLOOR = 0.04
 # Dynamic frames supervise ONLY dynamic eye/mouth/oral/teeth ROIs + grown silhouette alpha.
 DYNAMIC_SKIN_BASE_WEIGHT = 0.0
 MAX_INNER_SPLATS = 200_000
-# Run v6.0 GNM-parity: decoupled seam appearance anchor vs all-skin surfel geometry + LPIPS
+# Run v6.1 GNM-parity: dedicated strong seam anchor vs light core anchor + balanced SH2/SH3
 LAMBDA_ANCHOR_DC = 0.12
 LAMBDA_ANCHOR_REST = 0.05
 LAMBDA_ANCHOR_OPACITY = 0.08
+LAMBDA_SEAM_ANCHOR_DC = 0.65
+LAMBDA_SEAM_ANCHOR_REST = 0.25
+LAMBDA_SEAM_ANCHOR_OPACITY = 0.45
 LAMBDA_SKIN_SH_HIGH = 0.45
-LAMBDA_CORE_SKIN_SH_HIGH = 0.16
+LAMBDA_CORE_SKIN_SH_HIGH = 0.38
 LAMBDA_ORAL_SH_HIGH = 0.80
 LAMBDA_ORAL_SH_LOW = 0.15
 LAMBDA_LIP_EYELID_SH_HIGH = 0.45
@@ -229,8 +232,8 @@ def _build_spatial_weight_map(viewpoint_cam, height: int, width: int) -> torch.T
                     float(mouth_ell[2]) * sx,
                     float(mouth_ell[3]) * sy,
                     power=2.2,
-                    inner_r=0.82,
-                    fade_w=0.28,
+                    inner_r=0.76,
+                    fade_w=0.24,
                 )
                 focus = torch.maximum(focus, m_mask)
             eye_focus = roi_meta.get("eye_focus_ellipses")
@@ -713,7 +716,7 @@ def training(
                                 key == "face_box"
                                 and lpips_criterion is not None
                                 and iteration >= ORBIT_LPIPS_START_ITER
-                                and orbit_az_abs <= 55.0
+                                and orbit_az_abs <= 80.0
                                 and orbit_sharp >= 0.35
                             ):
                                 bx0, by0, bx1, by1 = scaled_box
@@ -750,7 +753,9 @@ def training(
                             key == "mouth_box"
                             and float(roi_meta.get("lip_open_mm", 0.0) or 0.0) > 3.0
                         ):
-                            m_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
+                            m_edge = _patch_sobel_grad_loss(
+                                pred_masked, gt_image, scaled_box, weight_map=weight_map
+                            )
                             losses["mouth_edge"] = m_edge * LAMBDA_DYN_MOUTH_EDGE
                         elif key == "eyes_box" and LAMBDA_DYN_EYE_EDGE > 0.0:
                             e_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
@@ -839,14 +844,29 @@ def training(
             else:
                 d_sh_high = torch.zeros_like(d_dc)
                 d_sh_low = torch.zeros_like(d_dc)
+            perim_mask = a_w >= 0.50
+            perim_w = a_w * perim_mask.to(a_w.dtype)
+            perim_sum = perim_w.sum().clamp_min(1.0)
+            core_a = a_w * (~perim_mask).to(a_w.dtype)
+            core_a_sum = core_a.sum().clamp_min(1.0)
             core_skin_w = (s_w * (1.0 - a_w)).clamp_min(0.0)
             core_sum = core_skin_w.sum().clamp_min(1.0)
+            seam_anchor_loss = (
+                LAMBDA_SEAM_ANCHOR_DC * (perim_w * d_dc).sum()
+                + LAMBDA_SEAM_ANCHOR_REST * (perim_w * d_rest).sum()
+                + LAMBDA_SEAM_ANCHOR_OPACITY * (perim_w * d_op).sum()
+                + LAMBDA_SKIN_SH_HIGH * (perim_w * d_sh_high).sum()
+            ) / perim_sum
+            core_anchor_loss = (
+                LAMBDA_ANCHOR_DC * (core_a * d_dc).sum()
+                + LAMBDA_ANCHOR_REST * (core_a * d_rest).sum()
+                + LAMBDA_ANCHOR_OPACITY * (core_a * d_op).sum()
+            ) / core_a_sum
             losses["anchor"] = (
-                LAMBDA_ANCHOR_DC * (a_w * d_dc).sum()
-                + LAMBDA_ANCHOR_REST * (a_w * d_rest).sum()
-                + LAMBDA_ANCHOR_OPACITY * (a_w * d_op).sum()
-                + LAMBDA_SKIN_SH_HIGH * (a_w * d_sh_high).sum()
-            ) / a_sum + LAMBDA_CORE_SKIN_SH_HIGH * (core_skin_w * d_sh_high).sum() / core_sum
+                seam_anchor_loss
+                + core_anchor_loss
+                + LAMBDA_CORE_SKIN_SH_HIGH * (core_skin_w * d_sh_high).sum() / core_sum
+            )
 
             if gaussians.binding is not None and gaussians._features_rest.shape[1] > 3:
                 sh_reg = torch.zeros((), dtype=d_sh_high.dtype, device=d_sh_high.device)

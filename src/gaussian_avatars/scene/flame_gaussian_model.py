@@ -18,13 +18,17 @@ from utils.graphics_utils import compute_face_orientation
 # from pytorch3d.transforms import matrix_to_quaternion
 from roma import rotmat_to_unitquat, quat_xyzw_to_wxyz
 
-# Run v6.0 GNM-parity densification caps: double skin budget (4.5) for pore/brow/nostril detail,
-# keep silky eye-skin guardrail (1.25), and stop lips_tight from starving the nose & cheeks!
+# Run v6.1 GNM-parity densification caps: keep 4.5x skin budget in core face for pores/brows/nose,
+# lock seam-perimeter exterior skin to 1.15x so cheek seams never build opaque walls, keep silky
+# eye-skin guardrail (1.25), and restore lips_tight (6.5) so lower-lip/mentolabial stays dense!
 DENSIFY_GROWTH_SKIN = 4.5
+DENSIFY_GROWTH_SEAM_SKIN = 1.15
 DENSIFY_GROWTH_EYE_SKIN = 1.25
-DENSIFY_GROWTH_LIPS = 4.5
+DENSIFY_GROWTH_LIPS = 6.5
 DENSIFY_GROWTH_LEARNABLE = 7.5
 DENSIFY_MIN_CAP_SKIN = 4.0
+DENSIFY_MIN_CAP_SEAM_SKIN = 1.0
+DENSIFY_MIN_CAP_LIPS = 6.0
 DENSIFY_MIN_CAP_LEARNABLE = 10.0
 
 
@@ -182,6 +186,10 @@ class FlameGaussianModel(GaussianModel):
         counts = self.binding_counter.float()
         growth = torch.full_like(counts, DENSIFY_GROWTH_SKIN)
         min_cap = torch.full_like(counts, DENSIFY_MIN_CAP_SKIN)
+        if self.face_w_in is not None and self.face_w_in.numel() == total_faces:
+            seam_skin = self.face_w_in < 0.78
+            growth[seam_skin] = DENSIFY_GROWTH_SEAM_SKIN
+            min_cap[seam_skin] = DENSIFY_MIN_CAP_SEAM_SKIN
         if self.eye_region_face_mask is not None and self.eye_region_face_mask.numel() == total_faces:
             growth[self.eye_region_face_mask] = DENSIFY_GROWTH_EYE_SKIN
         if learnable_faces is not None and learnable_faces.shape[0] == total_faces:
@@ -190,7 +198,7 @@ class FlameGaussianModel(GaussianModel):
             min_cap[learn_t] = DENSIFY_MIN_CAP_LEARNABLE
         if self.lips_tight_face_mask is not None and self.lips_tight_face_mask.numel() == total_faces:
             growth[self.lips_tight_face_mask] = DENSIFY_GROWTH_LIPS
-            min_cap[self.lips_tight_face_mask] = DENSIFY_MIN_CAP_SKIN
+            min_cap[self.lips_tight_face_mask] = DENSIFY_MIN_CAP_LIPS
         self.face_densify_cap = torch.maximum(torch.ceil(counts * growth), min_cap).to(torch.int32)
 
         self.select_mesh_by_timestep(0)
@@ -224,7 +232,8 @@ class FlameGaussianModel(GaussianModel):
         max_eye_tangential=0.0040,
         max_teeth_tangential=0.0022,
         max_oral_tangential=0.0030,
-        max_skin_tangential=0.0068,
+        max_core_skin_tangential=0.0038,
+        max_seam_skin_tangential=0.0025,
     ):
         if self.binding is None or self._scaling.numel() == 0:
             return
@@ -302,7 +311,8 @@ class FlameGaussianModel(GaussianModel):
             )
 
             tang = torch.hypot(metric_xyz[:, 0], metric_xyz[:, 2]).clamp_min(1e-8)
-            max_tang = torch.where(is_eye, max_eye_tangential, max_skin_tangential)
+            max_tang = torch.where(is_core_skin, max_core_skin_tangential, max_seam_skin_tangential)
+            max_tang = torch.where(is_eye, max_eye_tangential, max_tang)
             max_tang = torch.where(is_eyeball, max_eyeball_tangential, max_tang)
             max_tang = torch.where(is_oral, max_oral_tangential, max_tang)
             max_tang = torch.where(is_teeth, max_teeth_tangential, max_tang)
@@ -313,6 +323,21 @@ class FlameGaussianModel(GaussianModel):
                 metric_xyz[:, 2].mul_(t_scale)
 
             self._xyz.data.copy_(metric_xyz / sf_col)
+
+            # Run v6.1 Partition-of-Unity opacity ceiling on exterior seam-perimeter skin so
+            # frontal grazing views can NEVER build opaque (op->1.0) dark walls in front of
+            # clean frozen outer_shell cheek skin!
+            if self.face_w_in is not None and self.face_w_in.numel() > 0:
+                w_bind = self.face_w_in[self.binding]
+                is_seam_ext = (w_bind < 0.75) & (~is_eye) & (~is_eyeball) & (~is_oral) & (~is_teeth)
+                if is_seam_ext.any():
+                    max_pou_op = (1.0 - torch.pow(1.0 - 0.92, w_bind[is_seam_ext].clamp(0.02, 1.0))).clamp(
+                        1e-4, 0.999
+                    )
+                    max_pou_raw = self.inverse_opacity_activation(max_pou_op).unsqueeze(1)
+                    self._opacity.data[is_seam_ext] = torch.minimum(
+                        self._opacity.data[is_seam_ext], max_pou_raw
+                    )
 
     def load_meshes(self, train_meshes, test_meshes, tgt_train_meshes, tgt_test_meshes):
         if self.flame_param is None:
