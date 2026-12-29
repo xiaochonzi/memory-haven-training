@@ -95,14 +95,18 @@ SCLERA_STARTER_OPACITY: float = 0.300
 FALLBACK_SEED_WORLD_SCALE_M: float = 0.00090
 FALLBACK_SEED_OPACITY: float = 0.008
 
-# Run v5.1/v5.2 winning single-source skin: keep silky Run v5.1 eyelid/skin anchoring while
-# eliminating face-core mouth floaters and deep buried throat filler (>14mm inward).
+# Run v6.0 GNM-parity single-source skin: keep 1.0 appearance anchoring on the seam perimeter
+# (w_perim <= 0.72) while smoothly tapering to 0.06 in the central face core (w_perim >= 0.88) so
+# pores, brows, nostrils, and nose-tip gloss break past P0 Brush's 51.7%-sharpness ceiling!
 INNER_FACE_ELLIPSE_FADE_M: float = 0.034
 INNER_FACE_CHIN_FADE_M: float = 0.016
 CHIN_CUT_BELOW_JAW_M: float = 0.004
 CHIN_Y_CUT_EXTRA_M: float = 0.004
 ANCHOR_WEIGHT_SKIN: float = 1.0
-ANCHOR_WEIGHT_EYELID: float = 0.15
+ANCHOR_WEIGHT_CORE_SKIN: float = 0.06
+ANCHOR_CORE_W_START: float = 0.72
+ANCHOR_CORE_W_END: float = 0.88
+ANCHOR_WEIGHT_EYELID: float = 0.25
 ANCHOR_WEIGHT_LIP_PARTING: float = 0.15
 ANCHOR_WEIGHT_EYEBALL: float = 0.0
 SCLERA_STARTER_Y_LIMIT_M: float = 0.0055
@@ -208,6 +212,10 @@ class OuterShellBundle:
     lips_tight_face_mask: NDArray[np.bool_] = field(
         default_factory=lambda: np.zeros((0,), dtype=np.bool_)
     )
+    inner_surfel_weight: NDArray[np.float32] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.float32)
+    )
+    face_w_in: NDArray[np.float32] = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
 
 
 def smooth_step_cos(t: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -1212,14 +1220,30 @@ def build_outer_shell_bundle(
     in_dc_p0 = cloud.dc[keep_in].copy()
     in_sh_rest_p0 = cloud.sh_rest_cm[keep_in].copy()
 
-    # Keep Run v5.1 silky multi-view P0 anchoring on static skin (1.0) and gentle 0.15 anchoring
-    # on eyelids & lip-parting zone (ablation proved un-anchoring upper-lid fold to 0.0/0.12 caused
-    # monocular-video speckled crust on upper eyelids!).
-    anchor_p0 = np.full(int(np.count_nonzero(keep_in)), ANCHOR_WEIGHT_SKIN, dtype=np.float32)
+    # Run v6.0 orthogonal anchoring:
+    # 1) surfel_p0 (geometry): stays 1.0 across ALL static exterior skin so surfels stay flat and
+    #    glued to local P0 surface_h (zero cheek/jaw step!).
+    # 2) anchor_p0 (appearance): stays 1.0 on the seam perimeter (w_perim <= 0.72) for zero seam,
+    #    and smoothly tapers to 0.06 in the central face core (w_perim >= 0.88) so 1080p eye-level
+    #    orbit views reconstruct GNM-level pores, brow hairs, nostrils, and nose-tip specular!
+    #    Eyelids stay gently anchored (0.25) to prevent monocular video crust.
+    w_perim_in = w_perim[keep_in]
+    core_taper = smooth_step_cos(
+        (w_perim_in - ANCHOR_CORE_W_START) / max(1e-5, ANCHOR_CORE_W_END - ANCHOR_CORE_W_START)
+    )
+    anchor_p0 = (
+        ANCHOR_WEIGHT_SKIN + (ANCHOR_WEIGHT_CORE_SKIN - ANCHOR_WEIGHT_SKIN) * core_taper
+    ).astype(np.float32)
     anchor_p0[topo.eyelid_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYELID
     anchor_p0[lip_parting_zone[keep_in]] = ANCHOR_WEIGHT_LIP_PARTING
     anchor_p0[topo.eyeball_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYEBALL
     anchor_list: list[NDArray[np.float32]] = [anchor_p0]
+
+    surfel_p0 = np.full(int(np.count_nonzero(keep_in)), ANCHOR_WEIGHT_SKIN, dtype=np.float32)
+    surfel_p0[topo.eyelid_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYELID
+    surfel_p0[lip_parting_zone[keep_in]] = ANCHOR_WEIGHT_LIP_PARTING
+    surfel_p0[topo.eyeball_faces[in_bind_p0]] = ANCHOR_WEIGHT_EYEBALL
+    surfel_list: list[NDArray[np.float32]] = [surfel_p0]
 
     seed_xyz_list: list[NDArray[np.float32]] = [in_local_xyz_p0]
     seed_rot_list: list[NDArray[np.float32]] = [in_local_rot_p0]
@@ -1257,6 +1281,7 @@ def build_outer_shell_bundle(
             seed_rest_list.append(np.zeros((n_f, 45), dtype=np.float32))
             seed_bind_list.append(target_fids.copy())
             anchor_list.append(np.zeros(n_f, dtype=np.float32))
+            surfel_list.append(np.zeros(n_f, dtype=np.float32))
 
     # Fine 3x3 learnable starters on labial upper & lower teeth (resolves individual incisors!)
     labial_teeth_fids = np.where(topo.teeth_labial_faces & active_face_mask)[0].astype(np.int32)
@@ -1329,6 +1354,7 @@ def build_outer_shell_bundle(
         seed_rest_list.append(np.zeros((n_u, 45), dtype=np.float32))
         seed_bind_list.append(uncovered_fids)
         anchor_list.append(np.zeros(n_u, dtype=np.float32))
+        surfel_list.append(np.zeros(n_u, dtype=np.float32))
 
     learnable_face_mask = (
         topo.eyeball_faces | topo.inner_mouth_faces | topo.teeth_faces | topo.aperture_faces
@@ -1373,6 +1399,8 @@ def build_outer_shell_bundle(
         eyelid_face_mask=topo.eyelid_faces.astype(np.bool_),
         teeth_face_mask=topo.teeth_faces.astype(np.bool_),
         lips_tight_face_mask=topo.lips_tight_faces.astype(np.bool_),
+        inner_surfel_weight=np.concatenate(surfel_list, axis=0).astype(np.float32),
+        face_w_in=vert_w_in[faces].mean(axis=1).astype(np.float32),
     )
 
 
@@ -1418,6 +1446,8 @@ def save_outer_shell_npz(bundle: OuterShellBundle, output_path: Path) -> None:
         eyelid_face_mask=bundle.eyelid_face_mask,
         teeth_face_mask=bundle.teeth_face_mask,
         lips_tight_face_mask=bundle.lips_tight_face_mask,
+        inner_surfel_weight=bundle.inner_surfel_weight,
+        face_w_in=bundle.face_w_in,
     )
 
 
@@ -1535,5 +1565,15 @@ def load_outer_shell_npz(npz_path: Path) -> OuterShellBundle:
                 np.asarray(data["lips_tight_face_mask"], dtype=np.bool_)
                 if "lips_tight_face_mask" in data
                 else np.zeros((base_nf,), dtype=np.bool_)
+            ),
+            inner_surfel_weight=(
+                np.asarray(data["inner_surfel_weight"], dtype=np.float32)
+                if "inner_surfel_weight" in data
+                else np.zeros((0,), dtype=np.float32)
+            ),
+            face_w_in=(
+                np.asarray(data["face_w_in"], dtype=np.float32)
+                if "face_w_in" in data
+                else np.zeros((base_nf,), dtype=np.float32)
             ),
         )

@@ -18,12 +18,14 @@ from utils.graphics_utils import compute_face_orientation
 # from pytorch3d.transforms import matrix_to_quaternion
 from roma import rotmat_to_unitquat, quat_xyzw_to_wxyz
 
-# Per-face densification caps: keep Run v5.1 silky eye-skin cap (1.25) & rich teeth/oral (12.0)
-DENSIFY_GROWTH_SKIN = 2.4
+# Run v6.0 GNM-parity densification caps: double skin budget (4.5) for pore/brow/nostril detail,
+# keep silky eye-skin guardrail (1.25), and stop lips_tight from starving the nose & cheeks!
+DENSIFY_GROWTH_SKIN = 4.5
 DENSIFY_GROWTH_EYE_SKIN = 1.25
-DENSIFY_GROWTH_LEARNABLE = 12.0
-DENSIFY_MIN_CAP_SKIN = 3.0
-DENSIFY_MIN_CAP_LEARNABLE = 12.0
+DENSIFY_GROWTH_LIPS = 4.5
+DENSIFY_GROWTH_LEARNABLE = 7.5
+DENSIFY_MIN_CAP_SKIN = 4.0
+DENSIFY_MIN_CAP_LEARNABLE = 10.0
 
 
 class FlameGaussianModel(GaussianModel):
@@ -50,6 +52,7 @@ class FlameGaussianModel(GaussianModel):
         self.teeth_face_mask = None
         self.lips_tight_face_mask = None
         self.face_surface_h = None
+        self.face_w_in = None
 
         # binding is initialized once the mesh topology is known
         if self.binding is None:
@@ -87,6 +90,11 @@ class FlameGaussianModel(GaussianModel):
                 if "inner_anchor_weight" in data
                 else None
             )
+            inner_surfel_w = (
+                np.asarray(data["inner_surfel_weight"], dtype=np.float32)
+                if "inner_surfel_weight" in data
+                else None
+            )
             learnable_faces = (
                 np.asarray(data["learnable_face_mask"], dtype=np.bool_)
                 if "learnable_face_mask" in data
@@ -114,6 +122,10 @@ class FlameGaussianModel(GaussianModel):
                 self.face_surface_h = torch.from_numpy(
                     np.asarray(data["face_surface_h"], dtype=np.float32)
                 ).to(dtype=torch.float32, device="cuda")
+            if "face_w_in" in data:
+                arr_w = np.asarray(data["face_w_in"], dtype=np.float32)
+                if arr_w.size == total_faces:
+                    self.face_w_in = torch.from_numpy(arr_w).to(dtype=torch.float32, device="cuda")
 
         n_pts = int(inner_xyz.shape[0])
         binding_t = torch.from_numpy(inner_bind).to(dtype=torch.long, device="cuda")
@@ -155,8 +167,14 @@ class FlameGaussianModel(GaussianModel):
         # refined rather than re-grown from low-resolution video.
         self.point_aux = {}
         if inner_anchor_w is not None and inner_anchor_w.shape[0] == n_pts:
+            surfel_arr = (
+                inner_surfel_w
+                if inner_surfel_w is not None and inner_surfel_w.shape[0] == n_pts
+                else inner_anchor_w
+            )
             self.point_aux = {
                 "anchor_w": torch.from_numpy(inner_anchor_w).float().cuda(),
+                "surfel_w": torch.from_numpy(surfel_arr).float().cuda(),
                 "anchor_dc": self._features_dc.detach().clone(),
                 "anchor_rest": self._features_rest.detach().clone(),
                 "anchor_op": op_clamped.squeeze(1).detach().clone(),
@@ -170,6 +188,9 @@ class FlameGaussianModel(GaussianModel):
             learn_t = torch.from_numpy(learnable_faces).to(device="cuda")
             growth[learn_t] = DENSIFY_GROWTH_LEARNABLE
             min_cap[learn_t] = DENSIFY_MIN_CAP_LEARNABLE
+        if self.lips_tight_face_mask is not None and self.lips_tight_face_mask.numel() == total_faces:
+            growth[self.lips_tight_face_mask] = DENSIFY_GROWTH_LIPS
+            min_cap[self.lips_tight_face_mask] = DENSIFY_MIN_CAP_SKIN
         self.face_densify_cap = torch.maximum(torch.ceil(counts * growth), min_cap).to(torch.int32)
 
         self.select_mesh_by_timestep(0)
@@ -183,9 +204,10 @@ class FlameGaussianModel(GaussianModel):
         self,
         min_world_scale=0.00010,
         max_skin_world_scale=0.0022,
-        max_eye_world_scale=0.0012,
-        max_eyeball_world_scale=0.0011,
-        max_teeth_world_scale=0.0011,
+        max_core_skin_world_scale=0.00125,
+        max_eye_world_scale=0.0011,
+        max_eyeball_world_scale=0.00065,
+        max_teeth_world_scale=0.0010,
         max_oral_world_scale=0.0014,
         max_anisotropy=10.0,
         max_eyeball_outward_normal=0.00035,
@@ -233,7 +255,13 @@ class FlameGaussianModel(GaussianModel):
                 else zeros_b
             )
 
-            max_ws = torch.where(is_eye, max_eye_world_scale, max_skin_world_scale)
+            is_core_skin = (
+                self.face_w_in[self.binding] >= 0.85
+                if self.face_w_in is not None and self.face_w_in.numel() > 0
+                else zeros_b
+            )
+            max_ws = torch.where(is_core_skin, max_core_skin_world_scale, max_skin_world_scale)
+            max_ws = torch.where(is_eye, max_eye_world_scale, max_ws)
             max_ws = torch.where(is_eyeball, max_eyeball_world_scale, max_ws)
             max_ws = torch.where(is_oral, max_oral_world_scale, max_ws)
             max_ws = torch.where(is_teeth, max_teeth_world_scale, max_ws).unsqueeze(1)

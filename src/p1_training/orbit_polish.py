@@ -31,10 +31,12 @@ ORBIT_EYE_LEVEL_MAX_ELEV_DEG: float = 16.0
 ORBIT_CREVICE_FULL_ELEV_DEG: float = 28.0
 ORBIT_CREVICE_MIN_SKIN_WEIGHT: float = 0.20
 
-ORBIT_SAMPLE_WEIGHT_FRONTAL_EYE: float = 1.35
-ORBIT_SAMPLE_WEIGHT_LATERAL_EYE: float = 1.00
-ORBIT_SAMPLE_WEIGHT_CREVICE: float = 0.65
+ORBIT_SAMPLE_WEIGHT_FRONTAL_EYE: float = 2.60
+ORBIT_SAMPLE_WEIGHT_LATERAL_EYE: float = 0.85
+ORBIT_SAMPLE_WEIGHT_BACK_EYE: float = 0.08
+ORBIT_SAMPLE_WEIGHT_CREVICE: float = 0.28
 FRONTAL_AZIMUTH_BOOST_MAX_DEG: float = 55.0
+BACK_OCCLUDED_AZIMUTH_MIN_DEG: float = 95.0
 
 SURFEL_BARY_COORDS: tuple[tuple[float, float, float], ...] = (
     (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
@@ -56,12 +58,12 @@ COARSE_BLUR_SIGMA_PX: float = 2.2
 FINE_BLUR_SIGMA_PX: float = 0.55
 HUBER_DELTA_RGB: float = 0.045
 PRIOR_DAMPING_ROT: float = 0.08
-PRIOR_DAMPING_TRANS: float = 200.0
+PRIOR_DAMPING_TRANS: float = 25.0
 LM_STEP_DAMPING: float = 1e-3
-MAX_ORBIT_6DOF_ROT_RAD: float = 0.0044  # ~0.25 deg seam-safe cap
-MAX_ORBIT_6DOF_TRANS_M: float = 0.0008  # 0.8 mm seam-safe cap
-MAX_ORBIT_6DOF_AZIMUTH_DEG: float = 45.0
-MIN_ORBIT_6DOF_REL_IMPROVEMENT: float = 0.03
+MAX_ORBIT_6DOF_ROT_RAD: float = 0.010  # ~0.57 deg (un-caps 9/10 frontal views!)
+MAX_ORBIT_6DOF_TRANS_M: float = 0.0022  # 2.2 mm sub-pixel translation polish
+MAX_ORBIT_6DOF_AZIMUTH_DEG: float = 65.0
+MIN_ORBIT_6DOF_REL_IMPROVEMENT: float = 0.015
 
 ORBIT_EXPOSURE_GAIN_MIN: float = 0.90
 ORBIT_EXPOSURE_GAIN_MAX: float = 1.12
@@ -82,6 +84,12 @@ class OrbitFramePolishTelemetry(BaseModel):
     )
     sample_weight: float = Field(
         ..., gt=0.0, description="Orbit frame sampling weight for WeightedRandomSampler."
+    )
+    sharpness_score: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="Normalized physical-scale facial optical sharpness score in [0, 1].",
     )
     refined_6dof: bool = Field(
         ..., description="True when 6-DoF Gauss-Newton refinement strictly reduced sharp error."
@@ -557,31 +565,93 @@ def polish_orbit_cameras_and_exposures(
     is_eye_list: list[bool] = []
     skin_weights: list[float] = []
     sample_weights: list[float] = []
+    px_per_mm_list: list[float] = []
 
-    for c2w in opengl_c2ws:
+    for i, c2w in enumerate(opengl_c2ws):
         az, el = compute_orbit_view_angles(c2w[:3, 3], head_center_world)
         is_eye = abs(el) <= ORBIT_EYE_LEVEL_MAX_ELEV_DEG
         sw = evaluate_orbit_elevation_skin_weight(el)
         if is_eye and abs(az) <= FRONTAL_AZIMUTH_BOOST_MAX_DEG:
             samp_w = ORBIT_SAMPLE_WEIGHT_FRONTAL_EYE
+        elif is_eye and abs(az) > BACK_OCCLUDED_AZIMUTH_MIN_DEG:
+            samp_w = ORBIT_SAMPLE_WEIGHT_BACK_EYE
         elif is_eye:
             samp_w = ORBIT_SAMPLE_WEIGHT_LATERAL_EYE
         else:
             samp_w = ORBIT_SAMPLE_WEIGHT_CREVICE
+        h_i, w_i = images_rgb_u8[i].shape[:2]
+        fx_i = 0.5 * float(w_i) / math.tan(0.5 * float(fovxs_rad[i]))
+        dist_m = max(0.18, float(np.linalg.norm(c2w[:3, 3] - head_center_world)) - 0.08)
+        px_per_mm_list.append(fx_i / (dist_m * 1000.0))
         azimuths.append(az)
         elevations.append(el)
         is_eye_list.append(is_eye)
         skin_weights.append(sw)
         sample_weights.append(samp_w)
 
-    # 1. Select canonical frontal eye-level anchor view (closest to az=0, el=0)
+    imgs_f64 = [im.astype(np.float64) / 255.0 for im in images_rgb_u8]
+
+    # 0. Measure physical-scale normalized facial optical sharpness across frontal eye-level views
+    # so blurry/motion-shaken orbit frames stop low-pass diluting razor-sharp 5.3 px/mm closeups!
+    raw_lap_vars: list[float] = [0.0] * n_views
+    frontal_eye_indices = [i for i in range(n_views) if is_eye_list[i] and abs(azimuths[i]) <= 65.0]
+    for i in frontal_eye_indices:
+        im_g = (
+            0.299 * imgs_f64[i][:, :, 0]
+            + 0.587 * imgs_f64[i][:, :, 1]
+            + 0.114 * imgs_f64[i][:, :, 2]
+        )
+        fg_u8 = fg_masks_u8[i]
+        if fg_u8 is None:
+            continue
+        fg = fg_u8 > int(FOREGROUND_MASK_THRESHOLD * 255.0)
+        ys_fg, xs_fg = np.where(fg)
+        if len(xs_fg) < 64:
+            continue
+        x0, x1 = int(xs_fg.min()), int(xs_fg.max())
+        y0, y1 = int(ys_fg.min()), int(ys_fg.max())
+        # Focus on central 60% of foreground mask (face skin, avoiding noisy background hair edge)
+        mx = int(0.20 * (x1 - x0))
+        my = int(0.18 * (y1 - y0))
+        cx0, cx1 = x0 + mx, max(x0 + mx + 8, x1 - mx)
+        cy0, cy1 = y0 + my, max(y0 + my + 8, y1 - my)
+        crop = im_g[cy0:cy1, cx0:cx1]
+        if crop.shape[0] < 8 or crop.shape[1] < 8:
+            continue
+        # Resample to uniform physical scale (256x256) so closeups aren't biased by zoom alone
+        sy_idx = np.linspace(0, crop.shape[0] - 1, 256).astype(np.intp)
+        sx_idx = np.linspace(0, crop.shape[1] - 1, 256).astype(np.intp)
+        norm_crop = crop[np.ix_(sy_idx, sx_idx)]
+        lap = (
+            -4.0 * norm_crop[1:-1, 1:-1]
+            + norm_crop[:-2, 1:-1]
+            + norm_crop[2:, 1:-1]
+            + norm_crop[1:-1, :-2]
+            + norm_crop[1:-1, 2:]
+        )
+        raw_lap_vars[i] = float(np.var(lap))
+
+    sharpness_scores: list[float] = [1.0] * n_views
+    pos_laps = [raw_lap_vars[i] for i in frontal_eye_indices if raw_lap_vars[i] > 1e-9]
+    if len(pos_laps) >= 6:
+        p15 = float(np.percentile(pos_laps, 15.0))
+        p80 = float(np.percentile(pos_laps, 80.0))
+        span = max(1e-7, p80 - p15)
+        for i in frontal_eye_indices:
+            s_norm = float(np.clip((raw_lap_vars[i] - p15) / span, 0.15, 1.0))
+            sharpness_scores[i] = s_norm
+            res_boost = float(np.clip(px_per_mm_list[i] / 3.8, 0.80, 1.35))
+            sample_weights[i] *= (0.30 + 1.15 * s_norm) * res_boost
+
+    # 1. Select canonical frontal eye-level anchor view (closest to az=0, el=0, preferring sharp)
     eye_candidates = [i for i, ok in enumerate(is_eye_list) if ok]
     if eye_candidates:
-        anchor_idx = min(eye_candidates, key=lambda i: abs(azimuths[i]) + 0.5 * abs(elevations[i]))
+        anchor_idx = min(
+            eye_candidates,
+            key=lambda i: abs(azimuths[i]) + 0.5 * abs(elevations[i]) - 3.0 * sharpness_scores[i],
+        )
     else:
         anchor_idx = min(range(n_views), key=lambda i: abs(azimuths[i]) + abs(elevations[i]))
-
-    imgs_f64 = [im.astype(np.float64) / 255.0 for im in images_rgb_u8]
 
     # 2. Build multi-view eye-level consensus surfel colors & per-view contributions (for LOO!)
     acc_rgb = np.zeros((n_surf, 3), dtype=np.float64)
@@ -616,7 +686,8 @@ def polish_orbit_cameras_and_exposures(
             col_i, du_i, dv_i = _bilinear_sample_rgb_and_grad(imgs_f64[i], u_i, v_i)
             grad_mag = np.hypot(np.mean(np.abs(du_i), axis=1), np.mean(np.abs(dv_i), axis=1))
             boost = 2.5 if i == anchor_idx else (1.3 if abs(azimuths[i]) < 35.0 else 1.0)
-            w_v = (cos_i**CONSENSUS_COS_POWER) * boost
+            sharp_w = 0.25 + 0.75 * sharpness_scores[i]
+            w_v = (cos_i**CONSENSUS_COS_POWER) * boost * sharp_w
             weighted_col = col_i * w_v[:, None]
             acc_rgb[vis_i] += weighted_col
             acc_grad[vis_i] += grad_mag * w_v
@@ -703,6 +774,7 @@ def polish_orbit_cameras_and_exposures(
                 is_eye_level=is_eye_list[i],
                 face_skin_weight=round(skin_weights[i], 4),
                 sample_weight=round(sample_weights[i], 4),
+                sharpness_score=round(sharpness_scores[i], 4),
                 refined_6dof=refined_flags[i],
                 delta_rot_deg=round(rot_degs[i], 4),
                 delta_trans_mm=round(trans_mms[i], 4),

@@ -120,9 +120,9 @@ class TrackingConst(IntEnum):
 
 
 class TrainingConst(IntEnum):
-    """Default end-to-end GaussianAvatars training parameters (24k full-frame SH3)."""
+    """Default end-to-end GaussianAvatars training parameters (32k full-frame SH3)."""
 
-    ITERATIONS = 24_000
+    ITERATIONS = 32_000
     SAVE_INTERVAL = 8_000
     RESOLUTION_SCALE = 1
     SH_DEGREE = 3

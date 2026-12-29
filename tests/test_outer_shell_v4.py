@@ -97,7 +97,19 @@ def test_v4_bundle_anchors_and_learnable_mask_on_live_assets(tmp_path: Path) -> 
         & (out_p[:, 2] > anatomy.nose_tip_z - 0.040)
     )
     assert int(np.count_nonzero(in_mouth_box)) == 0
-    # Eyelids keep gentle 0.15 anchoring while static cheek/forehead skin remains 1.0
+    # Eyelids keep gentle 0.25 anchoring while seam perimeter stays 1.0 and core skin tapers to 0.06
     eyelid_inner = bundle.eyelid_face_mask[bundle.inner_binding]
     assert bool(np.any(eyelid_inner))
-    assert float(np.max(bundle.inner_anchor_weight[eyelid_inner])) <= 0.20
+    assert float(np.max(bundle.inner_anchor_weight[eyelid_inner])) <= 0.30
+    assert bundle.inner_surfel_weight.shape == bundle.inner_anchor_weight.shape
+    assert bundle.face_w_in.shape == (nf,)
+    # Core static skin has decoupled low appearance anchor (<=0.10) but full surfel anchor (1.0)
+    core_skin = (
+        (bundle.face_w_in[bundle.inner_binding] >= 0.92)
+        & (~bundle.eyeball_face_mask[bundle.inner_binding])
+        & (~bundle.eyelid_face_mask[bundle.inner_binding])
+        & (~bundle.oral_cavity_face_mask[bundle.inner_binding])
+        & (bundle.inner_surfel_weight >= 0.99)
+    )
+    assert bool(np.any(core_skin))
+    assert float(np.median(bundle.inner_anchor_weight[core_skin])) <= 0.10

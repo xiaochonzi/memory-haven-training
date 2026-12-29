@@ -391,10 +391,14 @@ class GaussianModel:
                 optimizable_tensors[group["name"]] = group["params"][0]
         return optimizable_tensors
 
-    def _aux_append(self, selected_mask, repeat=1):
+    def _aux_append(self, selected_mask, repeat=1, relax_core_anchor=False):
         """Append aux rows of ``selected_mask`` points (repeated ``repeat`` times)."""
         for key, val in list(self.point_aux.items()):
             new_rows = val[selected_mask]
+            if relax_core_anchor and key == "anchor_w":
+                # Free newly split core-face pore/brow/nostril splats from parent P0 average drag
+                # while keeping seam-perimeter splats (anchor_w >= 0.5) 100% locked!
+                new_rows = torch.where(new_rows < 0.5, new_rows * 0.5, new_rows)
             if repeat > 1:
                 new_rows = new_rows.repeat(repeat, *([1] * (val.dim() - 1)))
             self.point_aux[key] = torch.cat((val, new_rows), dim=0)
@@ -521,7 +525,7 @@ class GaussianModel:
             new_binding = self.binding[selected_pts_mask].repeat(N)
             self.binding = torch.cat((self.binding, new_binding))
             self.binding_counter.scatter_add_(0, new_binding, torch.ones_like(new_binding, dtype=torch.int32, device="cuda"))
-        self._aux_append(selected_pts_mask, repeat=N)
+        self._aux_append(selected_pts_mask, repeat=N, relax_core_anchor=True)
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation)
 

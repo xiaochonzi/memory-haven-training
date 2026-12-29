@@ -30,7 +30,7 @@ from gaussian_renderer import (
     network_gui,
     render,
 )
-from lpipsPyTorch import lpips
+from lpipsPyTorch import LPIPS, lpips
 from mesh_renderer import NVDiffRenderer
 from scene import CameraDataset, FlameGaussianModel, GaussianModel, Scene
 from utils.general_utils import safe_state
@@ -44,31 +44,38 @@ try:
 except ImportError:
     TENSORBOARD_FOUND = False
 
-ORBIT_SAMPLE_PROBABILITY = 0.54
-ORBIT_IRIS_SOFT_FLOOR = 0.28
-# Run v5 pure-3DGS: strict 0.0 RGB supervision from low-res dynamic video onto static skin!
+ORBIT_SAMPLE_PROBABILITY = 0.56
+# Run v6.0 surgical eye-socket split: ORBIT_IRIS_HALF_HEIGHT_M=4.6mm stays strictly inside the
+# corneal fissure (never touching upper eyelids!), so 0.04 stops drifting orbit irises from
+# smearing straight-gaze catchlights while multi-view orbit keeps 100% ownership of eyelid skin!
+ORBIT_IRIS_SOFT_FLOOR = 0.04
+# Run v5/v6 pure-3DGS: strict 0.0 RGB supervision from low-res dynamic video onto static skin!
 # Dynamic frames supervise ONLY dynamic eye/mouth/oral/teeth ROIs + grown silhouette alpha.
 DYNAMIC_SKIN_BASE_WEIGHT = 0.0
-MAX_INNER_SPLATS = 125_000
-# Run v5.2: single-source skin appearance anchoring + decoupled frontal-only SH damping
+MAX_INNER_SPLATS = 200_000
+# Run v6.0 GNM-parity: decoupled seam appearance anchor vs all-skin surfel geometry + LPIPS
 LAMBDA_ANCHOR_DC = 0.12
 LAMBDA_ANCHOR_REST = 0.05
 LAMBDA_ANCHOR_OPACITY = 0.08
 LAMBDA_SKIN_SH_HIGH = 0.45
+LAMBDA_CORE_SKIN_SH_HIGH = 0.16
 LAMBDA_ORAL_SH_HIGH = 0.80
 LAMBDA_ORAL_SH_LOW = 0.15
 LAMBDA_LIP_EYELID_SH_HIGH = 0.45
-LAMBDA_EYEBALL_SH_HIGH = 0.15
+LAMBDA_EYEBALL_SH_HIGH = 0.08
 LAMBDA_SURFEL_FLAT = 0.22
 SURFEL_SKIN_MAX_THICKNESS_M = 0.00032
 SURFEL_SKIN_OFFSET_TOL_M = 0.00075
-LAMBDA_ORBIT_EDGE = 0.14
-LAMBDA_DYN_MOUTH_EDGE = 0.05
+LAMBDA_ORBIT_EDGE = 0.22
+LAMBDA_ORBIT_LPIPS = 0.05
+ORBIT_LPIPS_START_ITER = 3_000
+ORBIT_LPIPS_CROP_PX = 256
+LAMBDA_DYN_MOUTH_EDGE = 0.06
 LAMBDA_DYN_EYE_EDGE = 0.00
 LAMBDA_ALPHA = 0.40
 ALPHA_DYN_ELLIPSE_GROW = 1.25
 _COORD_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
-_SOBEL_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_SOBEL_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
 def _preload_orbit_cameras_to_gpu(orbit_cams) -> bool:
@@ -291,7 +298,9 @@ def _build_alpha_weight_map(viewpoint_cam, height: int, width: int) -> torch.Ten
     )
 
 
-def _get_sobel_kernels(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def _get_sobel_kernels(
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     cached = _SOBEL_CACHE.get(device)
     if cached is not None:
         return cached
@@ -307,8 +316,14 @@ def _get_sobel_kernels(device: torch.device) -> tuple[torch.Tensor, torch.Tensor
         .view(1, 1, 3, 3)
         .repeat(3, 1, 1, 1)
     )
-    _SOBEL_CACHE[device] = (kx, ky)
-    return kx, ky
+    klap = (
+        torch.tensor([[-1.0, -1.0, -1.0], [-1.0, 8.0, -1.0], [-1.0, -1.0, -1.0]], device=device)
+        .div_(8.0)
+        .view(1, 1, 3, 3)
+        .repeat(3, 1, 1, 1)
+    )
+    _SOBEL_CACHE[device] = (kx, ky, klap)
+    return kx, ky, klap
 
 
 def _patch_sobel_grad_loss(
@@ -316,23 +331,44 @@ def _patch_sobel_grad_loss(
     gt_img: torch.Tensor,
     box_tuple,
     weight_map: torch.Tensor | None = None,
+    multiscale: bool = False,
 ) -> torch.Tensor:
-    """High-frequency Sobel gradient L1 loss preserving skin pores, brows, and lip/teeth edges."""
+    """Multi-scale Sobel + Laplacian high-frequency loss for GNM-level pores, brows, & nostrils."""
     x0, y0, x1, y1 = box_tuple
     p_pred = pred_masked[:, y0:y1, x0:x1].unsqueeze(0)
     p_gt = gt_img[:, y0:y1, x0:x1].unsqueeze(0)
-    kx, ky = _get_sobel_kernels(pred_masked.device)
+    kx, ky, klap = _get_sobel_kernels(pred_masked.device)
     gx_p = F.conv2d(p_pred, kx, padding=1, groups=3)
     gy_p = F.conv2d(p_pred, ky, padding=1, groups=3)
     gx_g = F.conv2d(p_gt, kx, padding=1, groups=3)
     gy_g = F.conv2d(p_gt, ky, padding=1, groups=3)
     diff = (gx_p - gx_g).abs() + (gy_p - gy_g).abs()
+    if multiscale:
+        lap_p = F.conv2d(p_pred, klap, padding=1, groups=3)
+        lap_g = F.conv2d(p_gt, klap, padding=1, groups=3)
+        diff = diff + 0.55 * (lap_p - lap_g).abs()
     if weight_map is not None:
-        # Gate out softened iris/eyelid zones so orbit Sobel never sharpens downward-gaze lids
         w_patch = (weight_map[:, y0:y1, x0:x1] > 0.85).to(diff.dtype).unsqueeze(0)
         denom = (w_patch.sum() * 3.0).clamp_min(16.0)
-        return (diff * w_patch).sum() / denom
-    return diff.mean()
+        loss_fine = (diff * w_patch).sum() / denom
+    else:
+        w_patch = None
+        loss_fine = diff.mean()
+    if multiscale and p_pred.shape[-2] >= 32 and p_pred.shape[-1] >= 32:
+        p_pred_h = F.avg_pool2d(p_pred, kernel_size=2, stride=2)
+        p_gt_h = F.avg_pool2d(p_gt, kernel_size=2, stride=2)
+        diff_h = (
+            (F.conv2d(p_pred_h, kx, padding=1, groups=3) - F.conv2d(p_gt_h, kx, padding=1, groups=3)).abs()
+            + (F.conv2d(p_pred_h, ky, padding=1, groups=3) - F.conv2d(p_gt_h, ky, padding=1, groups=3)).abs()
+        )
+        if w_patch is not None:
+            w_h = (F.avg_pool2d(w_patch, kernel_size=2, stride=2) > 0.85).to(diff_h.dtype)
+            denom_h = (w_h.sum() * 3.0).clamp_min(16.0)
+            loss_coarse = (diff_h * w_h).sum() / denom_h
+        else:
+            loss_coarse = diff_h.mean()
+        return loss_fine + 0.50 * loss_coarse
+    return loss_fine
 
 
 def _patch_l1_ssim_loss(
@@ -487,6 +523,18 @@ def training(
         iter_orbit = None
         iter_dynamic = None
 
+    # Instantiate frozen VGG-LPIPS ONCE for sharp eye-level orbit pore/brow perceptual loss
+    lpips_criterion = None
+    if LAMBDA_ORBIT_LPIPS > 0.0:
+        try:
+            lpips_criterion = LPIPS(net_type="vgg", version="0.1").cuda().eval()
+            for _p in lpips_criterion.parameters():
+                _p.requires_grad_(False)
+            print("[Train] Initialized cached frozen VGG-LPIPS for sharp eye-level orbit face crops")
+        except Exception as _exc:
+            print(f"[Train] Warning: VGG-LPIPS unavailable ({_exc}); continuing without LPIPS")
+            lpips_criterion = None
+
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -632,6 +680,8 @@ def training(
             is_eye_orbit = bool(roi_meta.get("is_orbit", False)) and bool(
                 roi_meta.get("is_eye_level", True)
             )
+            orbit_sharp = float(roi_meta.get("orbit_sharpness_score", 1.0) or 1.0)
+            orbit_az_abs = abs(float(roi_meta.get("orbit_azimuth_deg", 0.0) or 0.0))
             roi_accum = None
             edge_accum = None
             roi_weight_total = 0.0
@@ -644,14 +694,58 @@ def training(
                             pred_masked, gt_image, scaled_box, opt.lambda_dssim
                         ) * w_roi
                         roi_accum = term if roi_accum is None else (roi_accum + term)
-                        if is_eye_orbit:
+                        if is_eye_orbit and orbit_sharp >= 0.30:
                             e_term = (
                                 _patch_sobel_grad_loss(
-                                    pred_masked, gt_image, scaled_box, weight_map=weight_map
+                                    pred_masked,
+                                    gt_image,
+                                    scaled_box,
+                                    weight_map=weight_map,
+                                    multiscale=True,
                                 )
                                 * w_roi
+                                * orbit_sharp
                             )
                             edge_accum = e_term if edge_accum is None else (edge_accum + e_term)
+                            # Native-res random 256x256 VGG-LPIPS crop on sharp frontal eye-level
+                            # views (eyelids/irises strictly masked to GT where weight_map <= 0.85)
+                            if (
+                                key == "face_box"
+                                and lpips_criterion is not None
+                                and iteration >= ORBIT_LPIPS_START_ITER
+                                and orbit_az_abs <= 55.0
+                                and orbit_sharp >= 0.35
+                            ):
+                                bx0, by0, bx1, by1 = scaled_box
+                                cw = min(ORBIT_LPIPS_CROP_PX, bx1 - bx0)
+                                ch = min(ORBIT_LPIPS_CROP_PX, by1 - by0)
+                                if cw >= 64 and ch >= 64:
+                                    rx0 = bx0 + (
+                                        randint(0, max(0, (bx1 - bx0) - cw))
+                                        if (bx1 - bx0) > cw
+                                        else 0
+                                    )
+                                    ry0 = by0 + (
+                                        randint(0, max(0, (by1 - by0) - ch))
+                                        if (by1 - by0) > ch
+                                        else 0
+                                    )
+                                    w_crop = (
+                                        weight_map[:, ry0 : ry0 + ch, rx0 : rx0 + cw] > 0.85
+                                    ).to(pred_masked.dtype)
+                                    p_crop = (
+                                        pred_masked[:, ry0 : ry0 + ch, rx0 : rx0 + cw] * w_crop
+                                        + gt_image[:, ry0 : ry0 + ch, rx0 : rx0 + cw].detach()
+                                        * (1.0 - w_crop)
+                                    ).unsqueeze(0)
+                                    g_crop = gt_image[
+                                        :, ry0 : ry0 + ch, rx0 : rx0 + cw
+                                    ].unsqueeze(0)
+                                    losses["lpips"] = (
+                                        lpips_criterion(p_crop, g_crop).mean()
+                                        * LAMBDA_ORBIT_LPIPS
+                                        * orbit_sharp
+                                    )
                         elif (
                             key == "mouth_box"
                             and float(roi_meta.get("lip_open_mm", 0.0) or 0.0) > 3.0
@@ -731,26 +825,28 @@ def training(
         aux = getattr(gaussians, "point_aux", None)
         if aux and "anchor_w" in aux and aux["anchor_w"].shape[0] == gaussians._xyz.shape[0]:
             a_w = aux["anchor_w"]
+            s_w = aux["surfel_w"] if "surfel_w" in aux else a_w
             a_sum = a_w.sum().clamp_min(1.0)
+            s_sum = s_w.sum().clamp_min(1.0)
             d_dc = (gaussians._features_dc - aux["anchor_dc"]).abs().mean(dim=(1, 2))
             d_rest = (gaussians._features_rest - aux["anchor_rest"]).abs().mean(dim=(1, 2))
-            # Symmetric opacity anchor prevents Run v5 opacity saturation (>25% pinned at 1.0)
             d_op = (gaussians.get_opacity.squeeze(1) - aux["anchor_op"]).abs()
-            # Match P0 outer_shell SH1 parity on anchored skin, AND decouple SH2/SH3 damping for
-            # frontal-only dynamic oral/teeth/lip/eyelid/eyeball faces so oblique Yaw ±30..60° never
-            # suffers 20x SH2/SH3 view-dependence blowups!
+            # Match P0 outer_shell SH1 parity strictly on the seam perimeter (a_w -> 1), while
+            # letting the central face core (s_w * (1 - a_w)) keep gentle SH2/SH3 specular gloss!
             if gaussians._features_rest.shape[1] > 3:
                 d_sh_high = gaussians._features_rest[:, 3:, :].pow(2).mean(dim=(1, 2))
                 d_sh_low = gaussians._features_rest[:, :3, :].pow(2).mean(dim=(1, 2))
             else:
                 d_sh_high = torch.zeros_like(d_dc)
                 d_sh_low = torch.zeros_like(d_dc)
+            core_skin_w = (s_w * (1.0 - a_w)).clamp_min(0.0)
+            core_sum = core_skin_w.sum().clamp_min(1.0)
             losses["anchor"] = (
                 LAMBDA_ANCHOR_DC * (a_w * d_dc).sum()
                 + LAMBDA_ANCHOR_REST * (a_w * d_rest).sum()
                 + LAMBDA_ANCHOR_OPACITY * (a_w * d_op).sum()
                 + LAMBDA_SKIN_SH_HIGH * (a_w * d_sh_high).sum()
-            ) / a_sum
+            ) / a_sum + LAMBDA_CORE_SKIN_SH_HIGH * (core_skin_w * d_sh_high).sum() / core_sum
 
             if gaussians.binding is not None and gaussians._features_rest.shape[1] > 3:
                 sh_reg = torch.zeros((), dtype=d_sh_high.dtype, device=d_sh_high.device)
@@ -758,10 +854,16 @@ def training(
                 if oral_m is not None and oral_m.numel() > 0:
                     is_o = oral_m[gaussians.binding]
                     if is_o.any():
-                        sh_reg = sh_reg + LAMBDA_ORAL_SH_HIGH * d_sh_high[is_o].mean() + LAMBDA_ORAL_SH_LOW * d_sh_low[is_o].mean()
+                        sh_reg = (
+                            sh_reg
+                            + LAMBDA_ORAL_SH_HIGH * d_sh_high[is_o].mean()
+                            + LAMBDA_ORAL_SH_LOW * d_sh_low[is_o].mean()
+                        )
                 lip_m = getattr(gaussians, "lips_tight_face_mask", None)
                 lid_m = getattr(gaussians, "eyelid_face_mask", None)
-                if (lip_m is not None and lip_m.numel() > 0) or (lid_m is not None and lid_m.numel() > 0):
+                if (lip_m is not None and lip_m.numel() > 0) or (
+                    lid_m is not None and lid_m.numel() > 0
+                ):
                     is_ll = torch.zeros_like(d_sh_high, dtype=torch.bool)
                     if lip_m is not None and lip_m.numel() > 0:
                         is_ll = is_ll | lip_m[gaussians.binding]
@@ -776,8 +878,8 @@ def training(
                         sh_reg = sh_reg + LAMBDA_EYEBALL_SH_HIGH * d_sh_high[is_eb].mean()
                 losses["frontal_sh"] = sh_reg
 
-            # Flat-surfel skin manifold regularization centered around local P0 surface_h so
-            # jaw/cheek skin hugs the real P0 surface smoothly instead of stepping off outer_shell.
+            # Flat-surfel skin manifold regularization stays 1.0 (s_w) across ALL static skin so
+            # unlocking central-face appearance never creates geometry floaters or cheek steps!
             if gaussians.binding is not None and gaussians.face_scaling is not None:
                 min_ws = gaussians.get_scaling.min(dim=1).values
                 sf_b = gaussians.face_scaling[gaussians.binding].squeeze(-1)
@@ -790,7 +892,7 @@ def training(
                 surfel_pen = F.relu(min_ws - SURFEL_SKIN_MAX_THICKNESS_M) + F.relu(
                     normal_off_m - SURFEL_SKIN_OFFSET_TOL_M
                 )
-                losses["surfel"] = LAMBDA_SURFEL_FLAT * (a_w * surfel_pen).sum() / a_sum
+                losses["surfel"] = LAMBDA_SURFEL_FLAT * (s_w * surfel_pen).sum() / s_sum
 
         losses["total"] = sum([v for _, v in losses.items()])
         losses["total"].backward()

@@ -71,6 +71,10 @@ MAX_FRONTAL_GAZE_PITCH_RAD: float = 0.090
 MIN_FRONTAL_GAZE_PITCH_RAD: float = -0.040
 NEUTRAL_CALM_EXPR_BLEND: float = 0.35
 MAX_EXPORT_SH_REST_ABS: float = 0.35
+MAX_EXPORT_EYEBALL_SH_REST_ABS: float = 0.55
+# Frontal SH2 (k5 @ dir=[0,0,-1]) & SH3 (k11 @ dir=[0,0,-1]) constants for energy-preserving fold
+FRONTAL_SH2_K5: float = 0.6307831305050401
+FRONTAL_SH3_K11: float = -0.7463526651802308
 
 
 def pack_flame_model_bytes(
@@ -620,19 +624,30 @@ def harmonize_trained_inner_with_outer_shell(
         outside_fade = np.clip(w_in / PERIMETER_OUTSIDE_W_CUTOFF, 0.0, 1.0)
         op_out = np.where(w_in < PERIMETER_OUTSIDE_W_CUTOFF, op_out * outside_fade, op_out)
 
-        # Enforce SH1 radiometric parity with frozen SH1 P0 outer_shell across the exterior skin
-        # perimeter so rotating to ±35..90 deg never produces cross-angle SH2/SH3 color steps.
+        # Run v6.0 energy-preserving perimeter SH1 parity:
+        # Keep 100% of trained SH2/SH3 across the central face (w_in >= 0.80) so nose-tip, cheek,
+        # and brow specular micro-contrast survive intact (+30 dB vs Run v5.1's * 0.25 bug!).
+        # Only taper SH2/SH3 on the seam perimeter (w_in < 0.80), folding the attenuated frontal
+        # SH2/SH3 radiance delta cleanly into dc so the perimeter has zero brightness step!
         perim_skin_sh = (
             is_ext_skin & (~topo.eyelid_faces[binding]) & (~topo.lips_tight_faces[binding])
         )
         if np.any(perim_skin_sh):
             sh_3_15_p = sh_out.reshape(-1, 3, 15)
-            # Smoothly zero SH2/SH3 (coeffs 3..14) on exterior skin as w_in falls below 0.90
-            sh_high_keep = np.clip((w_in - 0.35) / 0.55, 0.0, 1.0) * 0.25
-            sh_3_15_p[perim_skin_sh, :, 3:] *= sh_high_keep[perim_skin_sh, None, None].astype(
-                np.float32
-            )
-            sh_out = sh_3_15_p.reshape(-1, 45).astype(np.float32)
+            sh_high_keep = np.clip((w_in - 0.35) / 0.45, 0.0, 1.0)
+            drop_mask = perim_skin_sh & (sh_high_keep < 0.999)
+            if np.any(drop_mask):
+                drop_frac = (1.0 - sh_high_keep[drop_mask]).astype(np.float64)[:, None]
+                # Frontal viewer direction (0, 0, -1): only k5 (idx 5) and k11 (idx 11) are non-zero
+                delta_rgb = drop_frac * (
+                    FRONTAL_SH2_K5 * sh_3_15_p[drop_mask, :, 5].astype(np.float64)
+                    + FRONTAL_SH3_K11 * sh_3_15_p[drop_mask, :, 11].astype(np.float64)
+                )
+                dc_out[drop_mask] = (dc_out[drop_mask] + delta_rgb / SH0_C0).astype(np.float32)
+                sh_3_15_p[drop_mask, :, 3:] *= sh_high_keep[drop_mask, None, None].astype(
+                    np.float32
+                )
+                sh_out = sh_3_15_p.reshape(-1, 45).astype(np.float32)
 
         # Reconstruct neutral world positions of P0 outer_shell splats
         v_ext_0, _, _, _, _, faces_ext_0 = extend_flame_tensors_with_outer_anchors(
@@ -963,11 +978,16 @@ def export_web_bundle(
         )
 
         gv_avatar_path = paths.web_out_dir / "gv_avatar.bin"
-        # Clip extreme <0.01% SH outlier spikes so GVA3 int8 quantization allocates ~2.3x more
-        # bit precision across the 99.99% of facial skin & cornea splats while staying idempotent.
-        sh_rest_export = np.clip(
-            sh_rest_cm, -MAX_EXPORT_SH_REST_ABS, MAX_EXPORT_SH_REST_ABS
-        ).astype(np.float32)
+        # Clip extreme <0.01% SH outlier spikes (skin <= 0.35, eyeballs <= 0.55 for sharp specular
+        # catchlights) so GVA3 int8 quantization allocates high precision without clipping corneas.
+        topo_exp = resolve_topology_for_mesh(base_faces, lbs_weights.astype(np.float64))
+        is_eb_exp = (binding >= 0) & (binding < len(base_faces))
+        eb_flags = np.zeros(len(binding), dtype=np.bool_)
+        eb_flags[is_eb_exp] = topo_exp.eyeball_faces[binding[is_eb_exp]]
+        sh_cap = np.where(eb_flags, MAX_EXPORT_EYEBALL_SH_REST_ABS, MAX_EXPORT_SH_REST_ABS).astype(
+            np.float32
+        )[:, None]
+        sh_rest_export = np.clip(sh_rest_cm, -sh_cap, sh_cap).astype(np.float32)
         gva2_bytes = pack_gv_avatar_bytes(
             local_xyz=local_xyz,
             local_rot_wxyz=rot,

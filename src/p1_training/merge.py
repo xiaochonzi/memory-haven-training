@@ -61,20 +61,23 @@ OPENGL_TO_OPENCV_CAM: NDArray[np.float64] = np.diag([1.0, -1.0, -1.0, 1.0])
 
 SKIN_GAIN_MIN: float = 0.90
 SKIN_GAIN_MAX: float = 1.10
-# Run v5.1/v5.2 winning orbit iris softening: keeps 210-view orbit 3D geometry rock-solid on
-# upper eyelid skin (ablation proved widening to 13.5mm/8.5mm caused monocular eyelid crust).
-ORBIT_IRIS_HALF_WIDTH_M: float = 0.0080
-ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0058
+# Run v6.0 surgical eye-socket split: keep orbit iris cutout strictly inside the corneal fissure
+# (±7.2mm x ±4.6mm, NEVER overlapping the upper eyelid crease!) so multi-view orbit keeps 100%
+# ownership of silky 3D eyelids while straight-gaze dynamic video owns only the crisp cornea/iris.
+ORBIT_IRIS_HALF_WIDTH_M: float = 0.0072
+ORBIT_IRIS_HALF_HEIGHT_M: float = 0.0046
 ORBIT_IRIS_Y_OFFSET_M: float = 0.0
-DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0110
-DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0075
+DYN_EYE_FOCUS_HALF_WIDTH_M: float = 0.0080
+DYN_EYE_FOCUS_HALF_HEIGHT_M: float = 0.0048
 DYN_EYE_FOCUS_Y_OFFSET_M: float = 0.0
-EYE_CUTOUT_HALF_WIDTH_M: float = 0.0090
-EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0055
+EYE_CUTOUT_HALF_WIDTH_M: float = 0.0085
+EYE_CUTOUT_HALF_HEIGHT_M: float = 0.0050
 IRIS_DETECT_HALF_WIDTH_M: float = 0.0140
 IRIS_DETECT_HALF_HEIGHT_M: float = 0.0080
-MAX_FRONTAL_EYE_POSE_RAD: float = 0.24
-MAX_IRIS_GAZE_DRIFT_RATIO: float = 0.17
+MAX_FRONTAL_EYE_POSE_RAD: float = 0.14
+MAX_IRIS_GAZE_DRIFT_RATIO: float = 0.11
+MAX_EYE_FOCUS_HEAD_YAW_RAD: float = 0.22
+MAX_EYE_FOCUS_SCALE_ERR: float = 0.035
 MIN_EYELID_BASELINE_DRIFT_M: float = 0.00035
 EYELID_LIP_ORTH_RANK: int = 12
 
@@ -723,15 +726,13 @@ def merge_orbit_and_dynamic_takes(
         & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) + 0.010)
         & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.048)
     )[0]
-    mouth_vert_idx = np.where(
-        (np.arange(num_verts) >= PROCEDURAL_TEETH_START_VID)
-        | (
-            (vert_w_in > 0.45)
-            & (verts_orbit[:, 1] < float(anatomy.eye_mid[1]) - 0.052)
-            & (verts_orbit[:, 1] > float(anatomy.eye_mid[1]) - 0.078)
-            & (np.abs(verts_orbit[:, 0] - float(anatomy.eye_mid[0])) < 0.028)
-        )
-    )[0]
+    # Run v6.0 exact topological mouth_vert_idx (lips_tight + inner_mouth + teeth ONLY) so
+    # mouth_ellipse NEVER overlaps the philtrum, upper-lip mole, or nostrils!
+    topo_merge = resolve_topology_for_mesh(faces_np, lbs_np.astype(np.float64))
+    mouth_face_mask = (
+        topo_merge.lips_tight_faces | topo_merge.inner_mouth_faces | topo_merge.teeth_faces
+    )
+    mouth_vert_idx = np.unique(faces_np[mouth_face_mask].ravel()).astype(np.intp)
     le_mask = lbs_np[:, 3] > 0.5
     re_mask = lbs_np[:, 4] > 0.5
 
@@ -895,6 +896,7 @@ def merge_orbit_and_dynamic_takes(
             "orbit_azimuth_deg": telem_i.azimuth_deg,
             "orbit_elevation_deg": telem_i.elevation_deg,
             "orbit_face_skin_weight": telem_i.face_skin_weight,
+            "orbit_sharpness_score": telem_i.sharpness_score,
         }
         iris_softboxes: list[list[float]] = []
         if cam_pos[2] > 0.04:
@@ -1351,15 +1353,17 @@ def merge_orbit_and_dynamic_takes(
                     mu_v, mv_v = mu[valid_m], mv[valid_m]
                     mcx = 0.5 * (float(np.min(mu_v)) + float(np.max(mu_v)))
                     mcy = 0.5 * (float(np.min(mv_v)) + float(np.max(mv_v)))
-                    mrx = max(18.0, 0.55 * (float(np.max(mu_v)) - float(np.min(mu_v))) + 10.0)
-                    mry = max(16.0, 0.58 * (float(np.max(mv_v)) - float(np.min(mv_v))) + 10.0)
+                    # Tight lip-only padding (+4px) so dynamic mouth supervision stops strictly at
+                    # the vermilion lip border and NEVER smears the philtrum mole or nostrils!
+                    mrx = max(14.0, 0.52 * (float(np.max(mu_v)) - float(np.min(mu_v))) + 4.0)
+                    mry = max(12.0, 0.52 * (float(np.max(mv_v)) - float(np.min(mv_v))) + 4.0)
                     roi_meta_dyn["mouth_ellipse"] = [
                         round(mcx, 2),
                         round(mcy, 2),
                         round(mrx, 2),
                         round(mry, 2),
                     ]
-                    mbox = _bbox_from_2d(mu_v, mv_v, w_d, h_d, pad_px=16)
+                    mbox = _bbox_from_2d(mu_v, mv_v, w_d, h_d, pad_px=10)
                     if mbox is not None:
                         roi_meta_dyn["mouth_box"] = mbox
 
@@ -1374,17 +1378,24 @@ def merge_orbit_and_dynamic_takes(
             eye_l_norm = float(np.linalg.norm(eyes_f[0, :3]))
             eye_r_norm = float(np.linalg.norm(eyes_f[0, 3:6]))
             iris_r = take_iris_ratios[f_idx]
-            is_off_gaze = max(eye_l_norm, eye_r_norm) > MAX_FRONTAL_EYE_POSE_RAD or (
-                all_frontal_iris_ratios
-                and iris_r is not None
-                and abs(iris_r - baseline_iris_ratio) > MAX_IRIS_GAZE_DRIFT_RATIO
+            head_yaw_rad = float(abs(new_rot[0, 1]))
+            bad_scale_take = abs(float(ray_alpha) - 1.0) > MAX_EYE_FOCUS_SCALE_ERR
+            is_off_gaze = (
+                max(eye_l_norm, eye_r_norm) > MAX_FRONTAL_EYE_POSE_RAD
+                or head_yaw_rad > MAX_EYE_FOCUS_HEAD_YAW_RAD
+                or bad_scale_take
+                or (
+                    all_frontal_iris_ratios
+                    and iris_r is not None
+                    and abs(iris_r - baseline_iris_ratio) > MAX_IRIS_GAZE_DRIFT_RATIO
+                )
             )
             le_c = posed_verts[le_mask].mean(axis=0)
             re_c = posed_verts[re_mask].mean(axis=0)
             eu, ev, ez, _ = project_points_centered(
                 np.vstack([le_c, re_c]), c2w_orbit_gl, fovx_d, w_d, h_d
             )
-            if is_off_gaze:
+            if is_off_gaze or norm_open > 0.40:
                 dyn_cutouts: list[list[float]] = []
                 for k in range(2):
                     if ez[k] > 0.15:
@@ -1423,7 +1434,14 @@ def merge_orbit_and_dynamic_takes(
                 if focus_ellipses:
                     roi_meta_dyn["eye_focus_ellipses"] = focus_ellipses
 
-            sample_w = 1.0 + 4.5 * norm_open + 1.2 * norm_expr + (0.0 if is_off_gaze else 0.6)
+            # Down-weight scale-mismatched / large head-turn frames (e.g., take_0004 HEAD_TURN)
+            # while boosting crisp straight-gaze open-eye frames and open-mouth articulation.
+            take_quality_mult = (
+                0.25 if (bad_scale_take or head_yaw_rad > MAX_EYE_FOCUS_HEAD_YAW_RAD) else 1.0
+            )
+            sample_w = take_quality_mult * (
+                1.0 + 4.2 * norm_open + 1.0 * norm_expr + (0.0 if is_off_gaze else 1.2)
+            )
             roi_meta_dyn["sample_weight"] = round(float(sample_w), 4)
 
             copied_keys = (
