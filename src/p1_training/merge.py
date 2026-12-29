@@ -1378,7 +1378,7 @@ def merge_orbit_and_dynamic_takes(
             eye_l_norm = float(np.linalg.norm(eyes_f[0, :3]))
             eye_r_norm = float(np.linalg.norm(eyes_f[0, 3:6]))
             iris_r = take_iris_ratios[f_idx]
-            head_yaw_rad = float(abs(new_rot[0, 1]))
+            head_yaw_rad = float(abs(new_rot.reshape(-1)[1]))
             bad_scale_take = abs(float(ray_alpha) - 1.0) > MAX_EYE_FOCUS_SCALE_ERR
             is_off_gaze = (
                 max(eye_l_norm, eye_r_norm) > MAX_FRONTAL_EYE_POSE_RAD
