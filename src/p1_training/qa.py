@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 import numpy as np
@@ -31,6 +32,7 @@ from scipy.ndimage import (
 
 from p1_training.enums import FlameTopologyConst
 from p1_training.export_web import eval_frontal_sh3_rgb
+from p1_training.flame_topology import load_flame_semantic_topology
 from p1_training.outer_shell import parse_p0_ply_to_upright
 from p1_training.web_codec import GaussianAvatarArrays, decode_gv_avatar_bytes
 
@@ -51,6 +53,36 @@ LUMA_WEIGHTS: NDArray[np.float64] = np.array([0.299, 0.587, 0.114], dtype=np.flo
 MAX_SEAM_LUMA_DIFF: float = 0.03
 MIN_SEAM_COVERAGE_RATIO: float = 0.80
 MAX_INNER_LUMA_DRIFT: float = 0.04
+
+
+class AnatomicalRegion(str, Enum):
+    """Canonical FLAME + outer-shell anatomical partition audited by ``qa.py``."""
+
+    TEETH = "teeth"
+    LIPS_TIGHT = "lips_tight"
+    INNER_MOUTH = "inner_mouth"
+    EYEBALLS = "eyeballs"
+    IRIS = "iris"
+    EYELIDS = "eyelids"
+    EXTERIOR_SKIN = "exterior_skin"
+    OUTER_SHELL = "outer_shell"
+
+
+class AnatomicalRegionStats(BaseModel):
+    """Per-region Gaussian geometry and opacity health telemetry (in millimeters)."""
+
+    region: AnatomicalRegion = Field(..., description="Anatomical region identifier.")
+    splat_count: int = Field(..., ge=0, description="Number of Gaussians bound to this region.")
+    world_scale_p50_mm: float = Field(
+        ..., ge=0.0, description="Median max-axis world Gaussian scale in millimeters."
+    )
+    world_scale_p95_mm: float = Field(
+        ..., ge=0.0, description="95th-percentile max-axis world Gaussian scale in millimeters."
+    )
+    opacity_p50: float = Field(..., ge=0.0, le=1.0, description="Median splat opacity in [0, 1].")
+    local_offset_p95_mm: float = Field(
+        ..., ge=0.0, description="95th-percentile world offset from parent triangle center in mm."
+    )
 
 
 class AvatarQaReport(BaseModel):
@@ -83,6 +115,10 @@ class AvatarQaReport(BaseModel):
         default=None, description="trained_inner_luma - reference_inner_luma (color drift)."
     )
     max_inner_luma_drift: float = Field(..., description="Gate threshold for |inner_luma_drift|.")
+    region_stats: list[AnatomicalRegionStats] = Field(
+        default_factory=list,
+        description="Per-region anatomical splat count, scale, opacity, and offset telemetry.",
+    )
     passed: bool = Field(..., description="True when every gate threshold is satisfied.")
     output_dir: Path = Field(..., description="Directory with qa_report.json and diagnostic PNGs.")
 
@@ -185,6 +221,85 @@ def splat_world_positions(
         np.einsum("nij,nj->ni", frames[b], local) * face_scale[b, None] + center[b],
         dtype=np.float64,
     )
+
+
+def compute_anatomical_region_stats(
+    verts: NDArray[np.float64],
+    faces: NDArray[np.int32],
+    avatar: GaussianAvatarArrays,
+) -> list[AnatomicalRegionStats]:
+    """Compute per-region splat geometry health metrics across FLAME regions and outer shell.
+
+    Args:
+        verts: Neutral posed FLAME vertices of shape ``(V, 3)`` in meters.
+        faces: FLAME triangle indices of shape ``(F, 3)``.
+        avatar: Decoded GVA Gaussian arrays.
+
+    Returns:
+        Ordered list of :class:`AnatomicalRegionStats` covering every :class:`AnatomicalRegion`.
+    """
+    tri = verts[faces]
+    a0 = tri[:, 1] - tri[:, 0]
+    a0_len = np.linalg.norm(a0, axis=1)
+    a0_u = a0 / np.maximum(a0_len, 1e-12)[:, None]
+    e2 = tri[:, 2] - tri[:, 0]
+    a1 = np.cross(a0_u, e2)
+    a1_u = a1 / np.maximum(np.linalg.norm(a1, axis=1), 1e-12)[:, None]
+    a2_u = -np.cross(a1_u, a0_u)
+    a2_u = a2_u / np.maximum(np.linalg.norm(a2_u, axis=1), 1e-12)[:, None]
+    face_scale = 0.5 * (a0_len + np.abs(np.einsum("fi,fi->f", a2_u, e2)))
+
+    binding = avatar.binding
+    n_inner_faces = int(FlameTopologyConst.NUM_FACES)
+    is_outer = binding >= n_inner_faces
+    safe_b = np.clip(binding, 0, len(face_scale) - 1)
+    sf_b = face_scale[safe_b]
+
+    max_local_scale = np.max(avatar.local_scale.astype(np.float64), axis=1)
+    world_scale_mm = max_local_scale * sf_b * 1000.0
+    local_offset_mm = np.linalg.norm(avatar.local_xyz.astype(np.float64), axis=1) * sf_b * 1000.0
+    op = avatar.opacity.astype(np.float64)
+
+    topo = load_flame_semantic_topology()
+    in_b = np.clip(binding, 0, n_inner_faces - 1)
+    inner = ~is_outer
+    region_masks: tuple[tuple[AnatomicalRegion, NDArray[np.bool_]], ...] = (
+        (AnatomicalRegion.TEETH, inner & topo.teeth_faces[in_b]),
+        (AnatomicalRegion.LIPS_TIGHT, inner & topo.lips_tight_faces[in_b]),
+        (AnatomicalRegion.INNER_MOUTH, inner & topo.inner_mouth_faces[in_b]),
+        (AnatomicalRegion.EYEBALLS, inner & topo.eyeball_faces[in_b]),
+        (AnatomicalRegion.IRIS, inner & topo.iris_faces[in_b]),
+        (AnatomicalRegion.EYELIDS, inner & topo.eyelid_faces[in_b]),
+        (AnatomicalRegion.EXTERIOR_SKIN, inner & topo.exterior_skin_faces[in_b]),
+        (AnatomicalRegion.OUTER_SHELL, is_outer),
+    )
+
+    stats: list[AnatomicalRegionStats] = []
+    for region, mask in region_masks:
+        cnt = int(np.count_nonzero(mask))
+        if cnt == 0:
+            stats.append(
+                AnatomicalRegionStats(
+                    region=region,
+                    splat_count=0,
+                    world_scale_p50_mm=0.0,
+                    world_scale_p95_mm=0.0,
+                    opacity_p50=0.0,
+                    local_offset_p95_mm=0.0,
+                )
+            )
+            continue
+        stats.append(
+            AnatomicalRegionStats(
+                region=region,
+                splat_count=cnt,
+                world_scale_p50_mm=round(float(np.percentile(world_scale_mm[mask], 50)), 4),
+                world_scale_p95_mm=round(float(np.percentile(world_scale_mm[mask], 95)), 4),
+                opacity_p50=round(float(np.percentile(op[mask], 50)), 4),
+                local_offset_p95_mm=round(float(np.percentile(local_offset_mm[mask], 95)), 4),
+            )
+        )
+    return stats
 
 
 def _save_png(path: Path, rgb: NDArray[np.float64]) -> None:
@@ -333,6 +448,7 @@ def run_avatar_qa(
     seam_overlay[..., 1] = band
     _save_png(output_dir / "qa_05_composite_seam_green.png", composite * 0.85 + seam_overlay)
 
+    region_stats = compute_anatomical_region_stats(verts, rig.faces, avatar)
     report = AvatarQaReport(
         gaussian_count=avatar.count,
         inner_count=int(np.count_nonzero(~outer)),
@@ -349,6 +465,7 @@ def run_avatar_qa(
         trained_inner_luma=trained_luma,
         inner_luma_drift=drift,
         max_inner_luma_drift=max_inner_luma_drift,
+        region_stats=region_stats,
         passed=bool(
             luma_diff <= max_seam_luma_diff
             and cov_ratio >= min_seam_coverage_ratio

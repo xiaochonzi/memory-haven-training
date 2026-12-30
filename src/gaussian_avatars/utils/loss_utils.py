@@ -31,17 +31,72 @@ def create_window(window_size, channel):
     return window
 
 _WINDOW_CACHE: dict[tuple[int, int, torch.device, torch.dtype], torch.Tensor] = {}
+_SEP_WINDOW_CACHE: dict[
+    tuple[int, int, torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]
+] = {}
+
+
+def _get_separable_windows(
+    window_size: int, channel: int, device: torch.device, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (window_size, channel, device, dtype)
+    cached = _SEP_WINDOW_CACHE.get(key)
+    if cached is not None:
+        return cached
+    w1d = gaussian(window_size, 1.5).to(device=device, dtype=dtype)
+    w_h = w1d.view(1, 1, 1, window_size).expand(channel, 1, 1, window_size).contiguous()
+    w_v = w1d.view(1, 1, window_size, 1).expand(channel, 1, window_size, 1).contiguous()
+    _SEP_WINDOW_CACHE[key] = (w_h, w_v)
+    return w_h, w_v
+
+
+def ssim_map(img1: torch.Tensor, img2: torch.Tensor, window_size: int = 11) -> torch.Tensor:
+    """Compute exact per-pixel SSIM map via batched separable 1D Gaussian convolutions.
+
+    Mathematically equivalent to the 2D ``11x11`` Gaussian kernel (``G_2D = g_1D @ g_1D.T``)
+    while reducing MACs by 5.5x and kernel launches from 5 to 2.
+    """
+    squeeze_batch = img1.ndim == 3
+    if squeeze_batch:
+        x1 = img1.unsqueeze(0)
+        x2 = img2.unsqueeze(0)
+    else:
+        x1 = img1
+        x2 = img2
+    batch = x1.shape[0]
+    channel = x1.shape[1]
+    pad = window_size // 2
+    w_h, w_v = _get_separable_windows(window_size, channel, x1.device, x1.dtype)
+
+    stacked = torch.cat((x1, x2, x1 * x1, x2 * x2, x1 * x2), dim=0)
+    blurred = F.conv2d(stacked, w_h, padding=(0, pad), groups=channel)
+    blurred = F.conv2d(blurred, w_v, padding=(pad, 0), groups=channel)
+    mu1, mu2, m11, m22, m12 = blurred.split(batch, dim=0)
+
+    mu1_sq = mu1.pow(2)
+    mu2_sq = mu2.pow(2)
+    mu1_mu2 = mu1 * mu2
+
+    sigma1_sq = m11 - mu1_sq
+    sigma2_sq = m22 - mu2_sq
+    sigma12 = m12 - mu1_mu2
+
+    c1 = 0.01**2
+    c2 = 0.03**2
+    out = ((2.0 * mu1_mu2 + c1) * (2.0 * sigma12 + c2)) / (
+        (mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2)
+    )
+    return out.squeeze(0) if squeeze_batch else out
 
 
 def ssim(img1, img2, window_size=11, size_average=True):
-    channel = img1.size(-3)
-    key = (window_size, channel, img1.device, img1.dtype)
-    window = _WINDOW_CACHE.get(key)
-    if window is None:
-        window = create_window(window_size, channel).to(device=img1.device, dtype=img1.dtype)
-        _WINDOW_CACHE[key] = window
+    out = ssim_map(img1, img2, window_size=window_size)
+    if size_average:
+        return out.mean()
+    if out.ndim == 3:
+        return out.mean()
+    return out.mean(1).mean(1).mean(1)
 
-    return _ssim(img1, img2, window, window_size, channel, size_average)
 
 def _ssim(img1, img2, window, window_size, channel, size_average=True):
     mu1 = F.conv2d(img1, window, padding=window_size // 2, groups=channel)
@@ -58,10 +113,10 @@ def _ssim(img1, img2, window, window_size, channel, size_average=True):
     C1 = 0.01 ** 2
     C2 = 0.03 ** 2
 
-    ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
+    ssim_out = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
 
     if size_average:
-        return ssim_map.mean()
+        return ssim_out.mean()
     else:
-        return ssim_map.mean(1).mean(1).mean(1)
+        return ssim_out.mean(1).mean(1).mean(1)
 

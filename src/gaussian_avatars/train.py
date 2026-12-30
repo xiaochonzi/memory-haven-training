@@ -35,7 +35,7 @@ from mesh_renderer import NVDiffRenderer
 from scene import CameraDataset, FlameGaussianModel, GaussianModel, Scene
 from utils.general_utils import safe_state
 from utils.image_utils import error_map, psnr
-from utils.loss_utils import l1_loss, ssim
+from utils.loss_utils import l1_loss, ssim, ssim_map
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -431,8 +431,14 @@ def _patch_l1_ssim_loss(
     gt_img: torch.Tensor,
     box_tuple,
     lambda_dssim: float,
+    abs_err_map: torch.Tensor | None = None,
+    full_ssim_map: torch.Tensor | None = None,
 ) -> torch.Tensor:
     x0, y0, x1, y1 = box_tuple
+    if abs_err_map is not None and full_ssim_map is not None:
+        l1_val = abs_err_map[:, y0:y1, x0:x1].mean()
+        ssim_val = full_ssim_map[:, y0:y1, x0:x1].mean()
+        return (1.0 - lambda_dssim) * l1_val + lambda_dssim * (1.0 - ssim_val)
     p_pred = pred_masked[:, y0:y1, x0:x1]
     p_gt = gt_img[:, y0:y1, x0:x1]
     return (1.0 - lambda_dssim) * l1_loss(p_pred, p_gt) + lambda_dssim * (1.0 - ssim(p_pred, p_gt))
@@ -760,11 +766,12 @@ def training(
                 )
 
         pred_masked = image * weight_map + gt_image.detach() * (1.0 - weight_map)
+        abs_err_raw = (image - gt_image).abs()
+        abs_err_masked = abs_err_raw * weight_map
         w_rgb_sum = (weight_map.sum() * 3.0).clamp_min(192.0)
-        losses["l1"] = (
-            ((image - gt_image).abs() * weight_map).sum() / w_rgb_sum * (1.0 - opt.lambda_dssim)
-        )
-        losses["ssim"] = (1.0 - ssim(pred_masked, gt_image)) * opt.lambda_dssim
+        losses["l1"] = abs_err_masked.sum() / w_rgb_sum * (1.0 - opt.lambda_dssim)
+        full_ssim_map = ssim_map(pred_masked, gt_image)
+        losses["ssim"] = (1.0 - full_ssim_map.mean()) * opt.lambda_dssim
 
         roi_meta = getattr(viewpoint_cam, "roi_meta", None)
         if isinstance(roi_meta, dict):
@@ -783,9 +790,17 @@ def training(
                 if isinstance(raw_box, list) and len(raw_box) == 4:
                     scaled_box = _scale_box(raw_box, sx, sy, img_w, img_h)
                     if scaled_box is not None:
-                        term = _patch_l1_ssim_loss(
-                            pred_masked, gt_image, scaled_box, opt.lambda_dssim
-                        ) * w_roi
+                        term = (
+                            _patch_l1_ssim_loss(
+                                pred_masked,
+                                gt_image,
+                                scaled_box,
+                                opt.lambda_dssim,
+                                abs_err_map=abs_err_masked,
+                                full_ssim_map=full_ssim_map,
+                            )
+                            * w_roi
+                        )
                         roi_accum = term if roi_accum is None else (roi_accum + term)
                         if is_eye_orbit and orbit_sharp >= 0.30:
                             e_term = (

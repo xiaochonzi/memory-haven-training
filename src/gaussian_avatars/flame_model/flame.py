@@ -512,17 +512,42 @@ class FlameHead(nn.Module):
             landmarks: N X number of landmarks X 3
         """
         batch_size = shape.shape[0]
-
-        betas = torch.cat([shape, expr], dim=1)
         full_pose = torch.cat([rotation, neck, jaw, eyes], dim=1)
-        template_vertices = self.v_template.unsqueeze(0).expand(batch_size, -1, -1)
-        
-        # Add shape contribution
-        v_shaped = template_vertices + blend_shapes(betas, self.shapedirs)
 
-        # Add personal offsets
-        if static_offset is not None:
-            v_shaped += static_offset
+        # Fast path: cache frozen (v_template + shape_blend + static_offset) so training does not
+        # recompute 300-dim shape einsum on every iteration (~4x fewer shapedirs FLOPs!).
+        if (
+            batch_size == 1
+            and not shape.requires_grad
+            and (static_offset is None or not static_offset.requires_grad)
+        ):
+            n_sh = shape.shape[1]
+            cache_key = (
+                int(shape.data_ptr()),
+                int(shape._version),
+                int(static_offset.data_ptr()) if static_offset is not None else 0,
+                int(static_offset._version) if static_offset is not None else 0,
+                n_sh,
+                shape.device,
+                shape.dtype,
+            )
+            cached = getattr(self, "_v_shape_base_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                v_base = cached[1]
+            else:
+                v_base = self.v_template.unsqueeze(0) + blend_shapes(
+                    shape, self.shapedirs[:, :, :n_sh]
+                )
+                if static_offset is not None:
+                    v_base = v_base + static_offset
+                self._v_shape_base_cache = (cache_key, v_base)
+            v_shaped = v_base + blend_shapes(expr, self.shapedirs[:, :, n_sh:])
+        else:
+            betas = torch.cat([shape, expr], dim=1)
+            template_vertices = self.v_template.unsqueeze(0).expand(batch_size, -1, -1)
+            v_shaped = template_vertices + blend_shapes(betas, self.shapedirs)
+            if static_offset is not None:
+                v_shaped = v_shaped + static_offset
 
         vertices, J, mat_rot = lbs(
             full_pose,

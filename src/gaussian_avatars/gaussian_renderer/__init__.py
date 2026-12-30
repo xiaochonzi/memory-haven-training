@@ -138,13 +138,19 @@ class OuterShellCoRasterState:
             new_pivot = self.j0 + (r0 @ (self.j1 - self.j0)) + trans_t
             posed_xyz = (rel @ r_head.T) + new_pivot[None, :]
 
-            q_head_xyzw = rotmat_to_unitquat(r_head[None, :, :]).expand(
-                self.head_quat_up.shape[0], -1
+            q_head_xyzw = rotmat_to_unitquat(r_head[None, :, :])[0]
+            qw, qx, qy, qz = q_head_xyzw[3], q_head_xyzw[0], q_head_xyzw[1], q_head_xyzw[2]
+            hq = self.head_quat_up
+            hw, hx, hy, hz = hq[:, 0], hq[:, 1], hq[:, 2], hq[:, 3]
+            posed_quat = torch.stack(
+                (
+                    qw * hw - qx * hx - qy * hy - qz * hz,
+                    qw * hx + qx * hw + qy * hz - qz * hy,
+                    qw * hy - qx * hz + qy * hw + qz * hx,
+                    qw * hz + qx * hy - qy * hx + qz * hw,
+                ),
+                dim=1,
             )
-            posed_quat = quat_xyzw_to_wxyz(
-                quat_product(q_head_xyzw, quat_wxyz_to_xyzw(self.head_quat_up))
-            )
-            posed_quat = torch.nn.functional.normalize(posed_quat, dim=1)
         return posed_xyz, self.head_opacity, self.head_scale_up, posed_quat, self.head_shs
 
 
