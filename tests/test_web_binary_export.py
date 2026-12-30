@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 
 import numpy as np
+from numpy.typing import NDArray
 
 from p1_training.enums import FlameTopologyConst, OuterShellConst, WebBinaryMagic
 from p1_training.export_web import (
@@ -13,6 +14,7 @@ from p1_training.export_web import (
     MAX_NECK_NOD_RAD,
     NEUTRAL_CALM_EXPR_BLEND,
     TARGET_STRAIGHT_GAZE_ELEV_RAD,
+    calibrate_dual_axis_gaze_from_composited_eyes,
     calibrate_frontal_eyes_pose_from_trained_iris,
     derive_calm_frontal_neutral_row,
     derive_subject_frontal_eyes_pose,
@@ -256,3 +258,90 @@ def test_calibrate_frontal_eyes_pose_aligns_downward_iris_upward() -> None:
     np.testing.assert_allclose(pose[3], elev_r - TARGET_STRAIGHT_GAZE_ELEV_RAD, atol=1e-4)
     assert pose[0] < 0.0
     assert pose[3] > 0.0
+
+
+def test_calibrate_dual_axis_gaze_centers_rightward_shifted_irises() -> None:
+    """Rightward-shifted binocular irises must receive negative conjugate yaw to center gaze."""
+    v_shaped = np.array(
+        [
+            [0.032, 0.038, 0.060],
+            [0.037, 0.038, 0.060],
+            [0.032, 0.043, 0.060],
+            [-0.032, 0.038, 0.060],
+            [-0.027, 0.038, 0.060],
+            [-0.032, 0.043, 0.060],
+        ],
+        dtype=np.float32,
+    )
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    j_reg = np.zeros((5, 6), dtype=np.float32)
+    j_reg[3, 0] = 1.0
+    j_reg[4, 3] = 1.0
+    lbs = np.zeros((6, 5), dtype=np.float32)
+    lbs[:3, 3] = 1.0
+    lbs[3:, 4] = 1.0
+
+    from p1_training.outer_shell import SH0_C0, compute_triangle_frames
+
+    f_c, f_m, f_s = compute_triangle_frames(v_shaped.astype(np.float64), faces)
+    r_eye = 0.012
+    iris_az_shift_rad = np.radians(8.0)
+
+    lxyz_rows: list[NDArray[np.float64]] = []
+    bind_rows: list[int] = []
+    dc_rows: list[list[float]] = []
+    for face_idx, joint_pos in (
+        (0, v_shaped[0].astype(np.float64)),
+        (1, v_shaped[3].astype(np.float64)),
+    ):
+        for az_deg in range(-36, 37, 4):
+            for el_deg in range(-18, 13, 4):
+                az = np.radians(float(az_deg))
+                el = np.radians(float(el_deg))
+                pt = joint_pos + np.array(
+                    [
+                        r_eye * np.cos(el) * np.sin(az),
+                        r_eye * np.sin(el),
+                        r_eye * np.cos(el) * np.cos(az),
+                    ]
+                )
+                lxyz = (f_m[face_idx].T @ (pt - f_c[face_idx])) / f_s[face_idx]
+                is_iris = np.hypot(az - iris_az_shift_rad, el - np.radians(-6.0)) < np.radians(15.0)
+                luma = 0.07 if is_iris else 0.72
+                c0 = (luma - 0.5) / SH0_C0
+                lxyz_rows.append(lxyz)
+                bind_rows.append(face_idx)
+                dc_rows.append([c0, c0, c0])
+
+    n_splats = len(bind_rows)
+    local_xyz = np.asarray(lxyz_rows, dtype=np.float32)
+    binding = np.asarray(bind_rows, dtype=np.int32)
+    local_scale = np.full((n_splats, 3), 0.14, dtype=np.float32)
+    opacity = np.full(n_splats, 0.85, dtype=np.float32)
+    dc = np.asarray(dc_rows, dtype=np.float32)
+    sh_rest = np.zeros((n_splats, 45), dtype=np.float32)
+    expr_dirs = np.zeros((4, 6, 3), dtype=np.float32)
+    neutral_expr = np.zeros(4, dtype=np.float32)
+    fallback = np.array([0.09, 0.0, 0.0, 0.09, 0.0, 0.0], dtype=np.float32)
+
+    pose = calibrate_dual_axis_gaze_from_composited_eyes(
+        local_xyz=local_xyz,
+        local_scale=local_scale,
+        opacity=opacity,
+        dc=dc,
+        sh_rest_cm=sh_rest,
+        binding=binding,
+        v_shaped_fixed=v_shaped,
+        expr_dirs=expr_dirs,
+        neutral_expr=neutral_expr,
+        j_regressor=j_reg,
+        lbs_weights=lbs,
+        base_faces=faces,
+        canonical_translation=np.zeros(3, dtype=np.float32),
+        fallback_eyes_pose=fallback,
+    )
+    assert np.degrees(pose[1]) < -5.0
+    assert np.degrees(pose[4]) < -5.0
+    assert abs(np.degrees(pose[1] - pose[4])) <= 3.1
+    assert np.degrees(pose[0]) <= 0.5
+    assert np.degrees(pose[3]) <= 0.5

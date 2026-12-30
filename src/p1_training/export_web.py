@@ -64,6 +64,31 @@ MAX_EXPORT_ORAL_SH1_ABS: float = 0.08
 TARGET_STRAIGHT_GAZE_ELEV_RAD: float = -0.015
 MAX_IRIS_CALIBRATED_PITCH_RAD: float = 0.085
 MIN_IRIS_CALIBRATED_PITCH_RAD: float = -0.085
+GAZE_COMPOSITE_GRID_SIZE: int = 129
+GAZE_COMPOSITE_HALF_M: float = 0.016
+GAZE_COMPOSITE_MIN_OPACITY: float = 0.06
+GAZE_COMPOSITE_MIN_Z_OFFSET_M: float = -0.002
+GAZE_COMPOSITE_SCALE_SIGMA_RATIO: float = 1.45
+GAZE_COMPOSITE_STAMP_STEP_PX: float = 0.75
+GAZE_COMPOSITE_MAX_STAMP_IDX: int = 9
+GAZE_BAND_Y_MIN_M: float = -0.0032
+GAZE_BAND_Y_MAX_M: float = 0.0005
+GAZE_SIDE_BAND_X_INNER_M: float = 0.0025
+GAZE_SIDE_BAND_X_OUTER_M: float = 0.0085
+GAZE_CENTER_BAND_X_MAX_M: float = 0.0030
+GAZE_LOWER_RIM_Y_MIN_M: float = -0.0038
+GAZE_LOWER_RIM_Y_MAX_M: float = -0.0014
+GAZE_LOWER_RIM_X_MAX_M: float = 0.0035
+GAZE_YAW_SEARCH_LIMIT_DEG: int = 14
+GAZE_YAW_IMBALANCE_PENALTY: float = 0.80
+GAZE_MAX_CALIBRATED_YAW_DEG: float = 12.0
+GAZE_MAX_VERGENCE_DELTA_DEG: float = 1.5
+GAZE_PITCH_SEARCH_MIN_DEG: float = -1.5
+GAZE_PITCH_SEARCH_MAX_DEG: float = 3.0
+GAZE_PITCH_REF_WARMTH_DEG: float = 2.0
+GAZE_MAX_LOWER_WARMTH_RISE: float = 0.008
+GAZE_PITCH_STEP_DEG: float = 0.5
+GAZE_MIN_EYE_SPLATS: int = 32
 PERIMETER_WHITE_MATTE_LUMA_MIN: float = 0.96
 PERIMETER_WHITE_MATTE_SAT_MAX: float = 0.05
 PERIMETER_OUTSIDE_W_CUTOFF: float = 0.02
@@ -291,6 +316,318 @@ def calibrate_frontal_eyes_pose_from_trained_iris(
     return out_pose.astype(np.float32)
 
 
+def _render_frontal_eye_composite(
+    *,
+    eb_rel0: NDArray[np.float64],
+    eb_op: NDArray[np.float64],
+    eb_rgb: NDArray[np.float64],
+    eb_rad: NDArray[np.float64],
+    sk_rel: NDArray[np.float64],
+    sk_op: NDArray[np.float64],
+    sk_rgb: NDArray[np.float64],
+    sk_rad: NDArray[np.float64],
+    rx_deg: float,
+    ry_deg: float,
+    stamps: list[tuple[int, NDArray[np.float64]]],
+) -> NDArray[np.float64]:
+    """Composite eyeball + surrounding eyelid/skin splats into a frontal orthographic RGB patch."""
+    grid = GAZE_COMPOSITE_GRID_SIZE
+    half = GAZE_COMPOSITE_HALF_M
+    px_m = (2.0 * half) / float(grid - 1)
+    rot_m = Rotation.from_rotvec([np.radians(rx_deg), np.radians(ry_deg), 0.0]).as_matrix()
+    eb_rot = eb_rel0 @ rot_m.T
+
+    all_rel = np.concatenate([eb_rot, sk_rel], axis=0)
+    all_op = np.concatenate([eb_op, sk_op], axis=0)
+    all_rgb = np.concatenate([eb_rgb, sk_rgb], axis=0)
+    all_rad = np.concatenate([eb_rad, sk_rad], axis=0)
+    order = np.argsort(all_rel[:, 2])
+
+    img = np.zeros((grid, grid, 3), dtype=np.float64)
+    scale_to_px = float(grid - 1) / (2.0 * half)
+    for idx in order:
+        ux = int(round((float(all_rel[idx, 0]) + half) * scale_to_px))
+        uy = int(round((half - float(all_rel[idx, 1])) * scale_to_px))
+        s_idx = int(
+            np.clip(
+                round(
+                    (float(all_rad[idx]) * GAZE_COMPOSITE_SCALE_SIGMA_RATIO / px_m)
+                    / GAZE_COMPOSITE_STAMP_STEP_PX
+                ),
+                1,
+                GAZE_COMPOSITE_MAX_STAMP_IDX,
+            )
+        )
+        rad, kern = stamps[s_idx - 1]
+        if ux < rad or ux >= grid - rad or uy < rad or uy >= grid - rad:
+            continue
+        alpha = np.clip(float(all_op[idx]) * kern, 0.0, 0.96)[..., None]
+        sl_y = slice(uy - rad, uy + rad + 1)
+        sl_x = slice(ux - rad, ux + rad + 1)
+        img[sl_y, sl_x] = img[sl_y, sl_x] * (1.0 - alpha) + all_rgb[idx] * alpha
+    return img
+
+
+def calibrate_dual_axis_gaze_from_composited_eyes(
+    *,
+    local_xyz: NDArray[np.float32],
+    local_scale: NDArray[np.float32],
+    opacity: NDArray[np.float32],
+    dc: NDArray[np.float32],
+    sh_rest_cm: NDArray[np.float32],
+    binding: NDArray[np.int32],
+    v_shaped_fixed: NDArray[np.float32],
+    expr_dirs: NDArray[np.float32],
+    neutral_expr: NDArray[np.float32],
+    j_regressor: NDArray[np.float32],
+    lbs_weights: NDArray[np.float32],
+    base_faces: NDArray[np.int32],
+    canonical_translation: NDArray[np.float32],
+    fallback_eyes_pose: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    """Solve subject-agnostic straight-ahead dual-axis ``eyes_pose`` ``(6,)`` via sclera symmetry.
+
+    Renders both eyes in frontal orthographic splat composites (with actual eyelid occlusion and
+    SH3 frontal radiance), then:
+    1. Solves horizontal yaw ``ry`` per eye by maximizing visible left/right sclera symmetry and
+       central iris contrast inside the palpebral band, enforcing Hering conjugate coupling so the
+       two eyes never diverge or cross.
+    2. Solves vertical pitch ``rx`` by lifting downward-biased resting gaze toward straight-ahead
+       eye contact while rejecting any pitch that rotates warm/brownish unseen lower-eyeball shadow
+       into the lower eyelid rim.
+    """
+    n_base_faces = int(len(base_faces))
+    inner_mask = (binding >= 0) & (binding < n_base_faces)
+    if int(np.count_nonzero(inner_mask)) < GAZE_MIN_EYE_SPLATS:
+        return fallback_eyes_pose.astype(np.float32).copy()
+
+    n_expr = min(int(expr_dirs.shape[0]), int(len(neutral_expr)))
+    v_expr = v_shaped_fixed.astype(np.float64) + np.einsum(
+        "e,evk->vk",
+        neutral_expr[:n_expr].astype(np.float64),
+        expr_dirs[:n_expr].astype(np.float64),
+    )
+    v_world0 = v_expr + canonical_translation.astype(np.float64).reshape(1, 3)
+    f_centers, f_mats, f_scales = compute_triangle_frames(v_world0, base_faces)
+    topo = resolve_topology_for_mesh(base_faces, lbs_weights.astype(np.float64))
+    joints = j_regressor.astype(np.float64) @ v_world0
+
+    in_bind = binding[inner_mask]
+    fs_b = np.maximum(f_scales[in_bind], 1e-5)
+    wxyz_all = f_centers[in_bind] + np.einsum(
+        "nij,nj->ni",
+        f_mats[in_bind],
+        local_xyz[inner_mask].astype(np.float64) * fs_b[:, None],
+    )
+    wrad_all = np.mean(local_scale[inner_mask].astype(np.float64), axis=1) * fs_b
+    op_all = opacity[inner_mask].astype(np.float64)
+    rgb_all = eval_frontal_sh3_rgb(wxyz_all, dc[inner_mask], sh_rest_cm[inner_mask])
+
+    eb_l_mask = topo.left_eyeball_faces[in_bind]
+    eb_r_mask = topo.right_eyeball_faces[in_bind]
+    if (
+        int(np.count_nonzero(eb_l_mask)) < GAZE_MIN_EYE_SPLATS
+        or int(np.count_nonzero(eb_r_mask)) < GAZE_MIN_EYE_SPLATS
+    ):
+        return fallback_eyes_pose.astype(np.float32).copy()
+
+    grid = GAZE_COMPOSITE_GRID_SIZE
+    half = GAZE_COMPOSITE_HALF_M
+    yy_g, xx_g = np.mgrid[0:grid, 0:grid]
+    gx = (xx_g / float(grid - 1) * 2.0 - 1.0) * half
+    gy = (1.0 - yy_g / float(grid - 1) * 2.0) * half
+
+    left_band = (
+        (gx >= -GAZE_SIDE_BAND_X_OUTER_M)
+        & (gx <= -GAZE_SIDE_BAND_X_INNER_M)
+        & (gy >= GAZE_BAND_Y_MIN_M)
+        & (gy <= GAZE_BAND_Y_MAX_M)
+    )
+    right_band = (
+        (gx >= GAZE_SIDE_BAND_X_INNER_M)
+        & (gx <= GAZE_SIDE_BAND_X_OUTER_M)
+        & (gy >= GAZE_BAND_Y_MIN_M)
+        & (gy <= GAZE_BAND_Y_MAX_M)
+    )
+    center_band = (
+        (np.abs(gx) <= GAZE_CENTER_BAND_X_MAX_M)
+        & (gy >= GAZE_BAND_Y_MIN_M)
+        & (gy <= GAZE_BAND_Y_MAX_M)
+    )
+    lower_rim_band = (
+        (np.abs(gx) <= GAZE_LOWER_RIM_X_MAX_M)
+        & (gy >= GAZE_LOWER_RIM_Y_MIN_M)
+        & (gy <= GAZE_LOWER_RIM_Y_MAX_M)
+    )
+
+    stamps: list[tuple[int, NDArray[np.float64]]] = []
+    for s_idx in range(1, GAZE_COMPOSITE_MAX_STAMP_IDX + 1):
+        sig = float(s_idx) * GAZE_COMPOSITE_STAMP_STEP_PX
+        rad = max(2, int(np.ceil(2.2 * sig)))
+        yy_s, xx_s = np.mgrid[-rad : rad + 1, -rad : rad + 1]
+        stamps.append((rad, np.exp(-0.5 * (xx_s * xx_s + yy_s * yy_s) / (sig * sig))))
+
+    eye_caches: list[tuple[NDArray[np.float64], ...]] = []
+    for j_idx, eb_side_mask in ((3, eb_l_mask), (4, eb_r_mask)):
+        jc = joints[j_idx]
+        near = (
+            (np.abs(wxyz_all[:, 0] - jc[0]) < half)
+            & (np.abs(wxyz_all[:, 1] - jc[1]) < half)
+            & (wxyz_all[:, 2] > jc[2] + GAZE_COMPOSITE_MIN_Z_OFFSET_M)
+            & (op_all > GAZE_COMPOSITE_MIN_OPACITY)
+        )
+        is_eb = eb_side_mask & near
+        is_sk = (~eb_l_mask) & (~eb_r_mask) & near
+        if int(np.count_nonzero(is_eb)) < GAZE_MIN_EYE_SPLATS:
+            return fallback_eyes_pose.astype(np.float32).copy()
+        eye_caches.append(
+            (
+                wxyz_all[is_eb] - jc[None, :],
+                op_all[is_eb],
+                rgb_all[is_eb],
+                wrad_all[is_eb],
+                wxyz_all[is_sk] - jc[None, :],
+                op_all[is_sk],
+                rgb_all[is_sk],
+                wrad_all[is_sk],
+            )
+        )
+
+    # Pass 1: Solve horizontal yaw per eye via sclera symmetry & iris contrast, then enforce
+    # Hering conjugate coupling so binocular gaze remains naturally parallel.
+    raw_yaws_deg: list[float] = []
+    for cache in eye_caches:
+        eb_rel0, eb_op, eb_rgb, eb_rad, sk_rel, sk_op, sk_rgb, sk_rad = cache
+        best_score = -1e9
+        best_ry = 0.0
+        for ry_int in range(-GAZE_YAW_SEARCH_LIMIT_DEG, GAZE_YAW_SEARCH_LIMIT_DEG + 1, 2):
+            img = _render_frontal_eye_composite(
+                eb_rel0=eb_rel0,
+                eb_op=eb_op,
+                eb_rgb=eb_rgb,
+                eb_rad=eb_rad,
+                sk_rel=sk_rel,
+                sk_op=sk_op,
+                sk_rgb=sk_rgb,
+                sk_rad=sk_rad,
+                rx_deg=0.0,
+                ry_deg=float(ry_int),
+                stamps=stamps,
+            )
+            luma = 0.299 * img[:, :, 0] + 0.587 * img[:, :, 1] + 0.114 * img[:, :, 2]
+            l_lu = float(luma[left_band].mean())
+            c_lu = float(luma[center_band].mean())
+            r_lu = float(luma[right_band].mean())
+            score = (0.5 * (l_lu + r_lu) - c_lu) - GAZE_YAW_IMBALANCE_PENALTY * abs(l_lu - r_lu)
+            if score > best_score:
+                best_score = score
+                best_ry = float(ry_int)
+        # Refine to 1-degree precision around coarse optimum
+        for ry_fine in (best_ry - 1.0, best_ry + 1.0):
+            if abs(ry_fine) > float(GAZE_YAW_SEARCH_LIMIT_DEG):
+                continue
+            img = _render_frontal_eye_composite(
+                eb_rel0=eb_rel0,
+                eb_op=eb_op,
+                eb_rgb=eb_rgb,
+                eb_rad=eb_rad,
+                sk_rel=sk_rel,
+                sk_op=sk_op,
+                sk_rgb=sk_rgb,
+                sk_rad=sk_rad,
+                rx_deg=0.0,
+                ry_deg=ry_fine,
+                stamps=stamps,
+            )
+            luma = 0.299 * img[:, :, 0] + 0.587 * img[:, :, 1] + 0.114 * img[:, :, 2]
+            l_lu = float(luma[left_band].mean())
+            c_lu = float(luma[center_band].mean())
+            r_lu = float(luma[right_band].mean())
+            score = (0.5 * (l_lu + r_lu) - c_lu) - GAZE_YAW_IMBALANCE_PENALTY * abs(l_lu - r_lu)
+            if score > best_score:
+                best_score = score
+                best_ry = ry_fine
+        raw_yaws_deg.append(best_ry)
+
+    ry_conj = 0.5 * (raw_yaws_deg[0] + raw_yaws_deg[1])
+    solved_yaws_deg = [
+        float(
+            np.clip(
+                ry_conj
+                + np.clip(
+                    ry_raw - ry_conj, -GAZE_MAX_VERGENCE_DELTA_DEG, GAZE_MAX_VERGENCE_DELTA_DEG
+                ),
+                -GAZE_MAX_CALIBRATED_YAW_DEG,
+                GAZE_MAX_CALIBRATED_YAW_DEG,
+            )
+        )
+        for ry_raw in raw_yaws_deg
+    ]
+
+    # Pass 2: Solve conjugate vertical pitch: lift as close to level/straight-ahead as possible
+    # without rotating warm/brownish unseen lower-eyeball shadow into either lower eyelid rim.
+    ref_warms: list[float] = []
+    for cache, ry_deg in zip(eye_caches, solved_yaws_deg, strict=True):
+        eb_rel0, eb_op, eb_rgb, eb_rad, sk_rel, sk_op, sk_rgb, sk_rad = cache
+        ref_img = _render_frontal_eye_composite(
+            eb_rel0=eb_rel0,
+            eb_op=eb_op,
+            eb_rgb=eb_rgb,
+            eb_rad=eb_rad,
+            sk_rel=sk_rel,
+            sk_op=sk_op,
+            sk_rgb=sk_rgb,
+            sk_rad=sk_rad,
+            rx_deg=GAZE_PITCH_REF_WARMTH_DEG,
+            ry_deg=ry_deg,
+            stamps=stamps,
+        )
+        ref_warms.append(float((ref_img[:, :, 0] - ref_img[:, :, 2])[lower_rim_band].mean()))
+
+    n_pitch_steps = (
+        int(round((GAZE_PITCH_SEARCH_MAX_DEG - GAZE_PITCH_SEARCH_MIN_DEG) / GAZE_PITCH_STEP_DEG))
+        + 1
+    )
+    pitch_candidates = [
+        GAZE_PITCH_SEARCH_MIN_DEG + float(k) * GAZE_PITCH_STEP_DEG for k in range(n_pitch_steps)
+    ]
+    solved_rx_deg = GAZE_PITCH_REF_WARMTH_DEG
+    for rx_cand in pitch_candidates:
+        max_warm_rise = 0.0
+        for cache, ry_deg, ref_w in zip(eye_caches, solved_yaws_deg, ref_warms, strict=True):
+            eb_rel0, eb_op, eb_rgb, eb_rad, sk_rel, sk_op, sk_rgb, sk_rad = cache
+            img = _render_frontal_eye_composite(
+                eb_rel0=eb_rel0,
+                eb_op=eb_op,
+                eb_rgb=eb_rgb,
+                eb_rad=eb_rad,
+                sk_rel=sk_rel,
+                sk_op=sk_op,
+                sk_rgb=sk_rgb,
+                sk_rad=sk_rad,
+                rx_deg=rx_cand,
+                ry_deg=ry_deg,
+                stamps=stamps,
+            )
+            warm_rise = float((img[:, :, 0] - img[:, :, 2])[lower_rim_band].mean()) - ref_w
+            max_warm_rise = max(max_warm_rise, warm_rise)
+        if max_warm_rise <= GAZE_MAX_LOWER_WARMTH_RISE:
+            solved_rx_deg = rx_cand
+            break
+
+    return np.array(
+        [
+            np.radians(solved_rx_deg),
+            np.radians(solved_yaws_deg[0]),
+            0.0,
+            np.radians(solved_rx_deg),
+            np.radians(solved_yaws_deg[1]),
+            0.0,
+        ],
+        dtype=np.float32,
+    )
+
+
 def derive_subject_frontal_eyes_pose(
     all_118: NDArray[np.float32],
     start_dynamic_ts: int = 1,
@@ -398,13 +735,16 @@ def derive_calm_frontal_neutral_row(
     all_118: NDArray[np.float32],
     canonical_translation: NDArray[np.float32],
     start_dynamic_ts: int = 1,
+    frontal_eyes_pose: NDArray[np.float32] | None = None,
 ) -> NDArray[np.float32]:
     """Construct ``(1, 118)`` straight-ahead neutral rest state from calm closed-mouth frames."""
     stride = int(FlameTopologyConst.DRIVE_STRIDE)
     n_expr = int(FlameTopologyConst.NUM_EXPR_PARAMS)
     neutral_row = np.zeros((1, stride), dtype=np.float32)
-    neutral_row[0, n_expr + 9 : n_expr + 15] = derive_subject_frontal_eyes_pose(
-        all_118, start_dynamic_ts=start_dynamic_ts
+    neutral_row[0, n_expr + 9 : n_expr + 15] = (
+        np.asarray(frontal_eyes_pose, dtype=np.float32).reshape(6)
+        if frontal_eyes_pose is not None
+        else derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=start_dynamic_ts)
     )
     neutral_row[0, n_expr + 15 : n_expr + 18] = np.asarray(
         canonical_translation, dtype=np.float32
@@ -1536,10 +1876,40 @@ def export_web_bundle(
         ).astype(np.float32)
 
         drive_paths: dict[str, Path] = {}
-        # Keep trained conjugate camera-facing median pitch (ablation proved overriding eyes_pose
-        # upward from +5.16 deg exposes unseen lower sclera speckles on resting neutral frames).
-        frontal_eyes = derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=1)
-        neutral_row = derive_calm_frontal_neutral_row(all_118, t_orbit0, start_dynamic_ts=1)
+        fallback_eyes = derive_subject_frontal_eyes_pose(all_118, start_dynamic_ts=1)
+        provisional_neutral = derive_calm_frontal_neutral_row(
+            all_118,
+            t_orbit0,
+            start_dynamic_ts=1,
+            frontal_eyes_pose=fallback_eyes,
+        )
+        frontal_eyes = calibrate_dual_axis_gaze_from_composited_eyes(
+            local_xyz=local_xyz,
+            local_scale=local_scale,
+            opacity=opacity,
+            dc=dc,
+            sh_rest_cm=sh_rest_export,
+            binding=binding,
+            v_shaped_fixed=v_shaped_out,
+            expr_dirs=expr_dirs_out,
+            neutral_expr=provisional_neutral[0, :n_expr],
+            j_regressor=j_reg_out,
+            lbs_weights=lbs_out,
+            base_faces=base_faces,
+            canonical_translation=t_orbit0,
+            fallback_eyes_pose=fallback_eyes,
+        )
+        print(
+            "[export-web] Dual-axis calibrated frontal eyes_pose (deg): "
+            f"L=({np.degrees(frontal_eyes[0]):+.2f}, {np.degrees(frontal_eyes[1]):+.2f}), "
+            f"R=({np.degrees(frontal_eyes[3]):+.2f}, {np.degrees(frontal_eyes[4]):+.2f})"
+        )
+        neutral_row = derive_calm_frontal_neutral_row(
+            all_118,
+            t_orbit0,
+            start_dynamic_ts=1,
+            frontal_eyes_pose=frontal_eyes,
+        )
         neutral_path = paths.web_out_dir / "drive_neutral.bin"
         neutral_path.write_bytes(pack_drive_track_bytes(neutral_row))
         drive_paths["neutral"] = neutral_path
