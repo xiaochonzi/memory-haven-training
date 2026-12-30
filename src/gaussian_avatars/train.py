@@ -52,7 +52,7 @@ ORBIT_IRIS_SOFT_FLOOR = 0.04
 # Run v5/v6 pure-3DGS: strict 0.0 RGB supervision from low-res dynamic video onto static skin!
 # Dynamic frames supervise ONLY dynamic eye/mouth/oral/teeth ROIs + grown silhouette alpha.
 DYNAMIC_SKIN_BASE_WEIGHT = 0.0
-MAX_INNER_SPLATS = 200_000
+MAX_INNER_SPLATS = 300_000
 # Run v6.1 GNM-parity: dedicated strong seam anchor vs light core anchor + balanced SH2/SH3
 LAMBDA_ANCHOR_DC = 0.12
 LAMBDA_ANCHOR_REST = 0.05
@@ -66,12 +66,14 @@ LAMBDA_ORAL_SH_HIGH = 1.60
 LAMBDA_ORAL_SH_LOW = 0.55
 LAMBDA_LIP_EYELID_SH_HIGH = 0.45
 LAMBDA_EYEBALL_SH_HIGH = 0.08
-LAMBDA_SURFEL_FLAT = 0.22
-LAMBDA_SURFEL_NORMAL = 0.03
-SURFEL_SKIN_MAX_THICKNESS_M = 0.00032
-SURFEL_SKIN_OFFSET_TOL_M = 0.00075
-LAMBDA_ORBIT_EDGE = 0.22
-LAMBDA_ORBIT_LPIPS = 0.08
+LAMBDA_SURFEL_FLAT = 0.25
+LAMBDA_SURFEL_NORMAL = 0.05
+LAMBDA_OPACITY_BIN = 0.018
+OPACITY_BIN_START_ITER = 6_000
+SURFEL_SKIN_MAX_THICKNESS_M = 0.00024
+SURFEL_SKIN_OFFSET_TOL_M = 0.00065
+LAMBDA_ORBIT_EDGE = 0.24
+LAMBDA_ORBIT_LPIPS = 0.12
 ORBIT_LPIPS_START_ITER = 3_000
 ORBIT_LPIPS_EVERY_N = 2
 ORBIT_LPIPS_CROP_PX = 256
@@ -1028,6 +1030,16 @@ def training(
                     (s_w * (LAMBDA_SURFEL_FLAT * surfel_pen + LAMBDA_SURFEL_NORMAL * normal_align_pen)).sum()
                     / s_sum
                 )
+                # Plan A (Run v6.5): push core static skin from translucent 0.15 watercolor soup
+                # toward crisp opaque micro-surfels (strictly excludes seam perimeter where
+                # Partition-of-Unity requires smooth fractional opacity!).
+                if iteration >= OPACITY_BIN_START_ITER and LAMBDA_OPACITY_BIN > 0.0:
+                    op_val = gaussians.get_opacity.squeeze(-1)
+                    losses["op_bin"] = (
+                        LAMBDA_OPACITY_BIN
+                        * (core_skin_w * (op_val * (1.0 - op_val))).sum()
+                        / core_sum
+                    )
 
         losses["total"] = sum([v for _, v in losses.items()])
         losses["total"].backward()

@@ -21,11 +21,11 @@ from roma import rotmat_to_unitquat, quat_xyzw_to_wxyz
 # Run v6.1 GNM-parity densification caps: keep 4.5x skin budget in core face for pores/brows/nose,
 # lock seam-perimeter exterior skin to 1.15x so cheek seams never build opaque walls, keep silky
 # eye-skin guardrail (1.25), and restore lips_tight (6.5) so lower-lip/mentolabial stays dense!
-DENSIFY_GROWTH_SKIN = 4.5
+DENSIFY_GROWTH_SKIN = 6.8
 DENSIFY_GROWTH_SEAM_SKIN = 1.15
-DENSIFY_GROWTH_EYE_SKIN = 1.25
-DENSIFY_GROWTH_LIPS = 6.5
-DENSIFY_GROWTH_LEARNABLE = 7.5
+DENSIFY_GROWTH_EYE_SKIN = 2.0
+DENSIFY_GROWTH_LIPS = 8.0
+DENSIFY_GROWTH_LEARNABLE = 8.5
 DENSIFY_MIN_CAP_SKIN = 4.0
 DENSIFY_MIN_CAP_SEAM_SKIN = 1.0
 DENSIFY_MIN_CAP_LIPS = 6.0
@@ -230,7 +230,7 @@ class FlameGaussianModel(GaussianModel):
         self,
         min_world_scale=0.00010,
         max_skin_world_scale=0.0022,
-        max_core_skin_world_scale=0.00125,
+        max_core_skin_world_scale=0.00095,
         max_eye_world_scale=0.0011,
         max_eyeball_world_scale=0.00065,
         max_lips_world_scale=0.00095,

@@ -103,7 +103,7 @@ def run_gaussian_avatars_training(
         "--opacity_reset_interval",
         str(opacity_reset),
         "--densify_grad_threshold",
-        "0.00013",
+        "0.000105",
         "--metric_scale",
         "--threshold_scale",
         "0.0026",
