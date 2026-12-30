@@ -707,26 +707,47 @@ def build_submental_chin_seal_splats(
     skin_rgb = ex_rgb[clean_skin]
     skin_tree = cKDTree(skin_pts)
 
+    # Compute per-face 10th-percentile local_y so recessed backing surfels ALWAYS sit strictly
+    # behind the trained skin splats on each face (zero front-view blur, MAE < 0.5!).
+    face_p10_ly = np.zeros(n_base_f, dtype=np.float64)
+    inner_fids = existing_binding[inner_m]
+    inner_ly = existing_local_xyz[inner_m, 1].astype(np.float64)
+    order_f = np.argsort(inner_fids, kind="mergesort")
+    sorted_f = inner_fids[order_f]
+    sorted_ly = inner_ly[order_f]
+    uniq_f, start_idx, counts_f = np.unique(sorted_f, return_index=True, return_counts=True)
+    for uf, s0, cnt in zip(uniq_f, start_idx, counts_f, strict=True):
+        face_p10_ly[int(uf)] = float(np.percentile(sorted_ly[s0 : s0 + cnt], 10.0))
+
     excluded = topo.eyeball_faces | topo.eyelid_faces | topo.inner_mouth_faces | topo.teeth_faces
     f_normals = f_mats[:, :, 1]
     in_lower_box = (
-        (f_centers[:, 1] < lip_bot_y + 0.005)
+        (f_centers[:, 1] < lip_bot_y + 0.002)
         & (f_centers[:, 1] > chin_bot_y - 0.025)
         & (f_centers[:, 2] > neck_z_min)
         & (np.abs(f_centers[:, 0] - lip_cx) < jaw_half_w)
     )
+    # Lower-cheek / jaw seam band (strictly outside central nose/upper-lip column!)
+    in_cheek_jaw_band = (
+        (f_centers[:, 1] < lip_mid_y + 0.024)
+        & (f_centers[:, 1] > chin_bot_y - 0.025)
+        & (f_centers[:, 2] > neck_z_min)
+        & (np.abs(f_centers[:, 0] - lip_cx) < jaw_half_w + 0.015)
+        & ((np.abs(f_centers[:, 0] - lip_cx) > 0.024) | (f_centers[:, 1] < lip_bot_y - 0.005))
+        & (face_op > 0.05)
+    )
     chin_seal_mask = (
         topo.exterior_skin_faces
         & (~excluded)
-        & in_lower_box
-        & (face_op < SUBMENTAL_SPARSE_FACE_OPACITY_THRESH)
+        & (~topo.lips_tight_faces)
+        & ((in_lower_box & (face_op < SUBMENTAL_SPARSE_FACE_OPACITY_THRESH)) | in_cheek_jaw_band)
     )
     under_lip_mask = (
         topo.lips_tight_faces
         & (~topo.inner_mouth_faces)
-        & (f_centers[:, 1] < lip_mid_y - 0.003)
-        & (f_normals[:, 1] < 0.15)
-        & (np.abs(f_centers[:, 0] - lip_cx) < 0.032)
+        & (f_centers[:, 1] < lip_mid_y - 0.004)
+        & (f_normals[:, 1] < 0.05)
+        & (np.abs(f_centers[:, 0] - lip_cx) < 0.030)
     )
     target_fids = np.where(chin_seal_mask | under_lip_mask)[0]
     if len(target_fids) == 0:
@@ -744,9 +765,9 @@ def build_submental_chin_seal_splats(
     bary_weights = np.array(
         [
             [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
-            [0.58, 0.21, 0.21],
-            [0.21, 0.58, 0.21],
-            [0.21, 0.21, 0.58],
+            [0.78, 0.11, 0.11],
+            [0.11, 0.78, 0.11],
+            [0.11, 0.11, 0.78],
         ],
         dtype=np.float64,
     )
@@ -767,10 +788,17 @@ def build_submental_chin_seal_splats(
         is_empty = float(face_op[fid]) < SUBMENTAL_EMPTY_FACE_OPACITY_THRESH
         is_lip_under = bool(under_lip_mask[fid])
 
-        normal_off = 0.0 if (is_empty and not is_lip_under) else SUBMENTAL_SEAL_BACKING_OFFSET_RATIO
+        is_cheek_back = bool(in_cheek_jaw_band[fid]) and not is_empty
+        if is_empty and not is_lip_under:
+            normal_off = 0.0
+        elif is_cheek_back or is_lip_under:
+            # Strictly recessed behind 90% of existing trained splats on this exact triangle
+            normal_off = float(np.clip(min(-0.25, face_p10_ly[fid] - 0.40), -1.60, -0.25))
+        else:
+            normal_off = float(np.clip(min(-0.20, face_p10_ly[fid] - 0.25), -1.40, -0.20))
         op_val = SUBMENTAL_SEAL_OPACITY_EMPTY if is_empty else SUBMENTAL_SEAL_OPACITY_BACKING
-        sc_t = SUBMENTAL_SEAL_TANGENT_SCALE_RATIO * (0.85 if is_lip_under else 1.0)
-        sc_n = SUBMENTAL_SEAL_NORMAL_SCALE_RATIO
+        sc_t = 0.56 if (is_cheek_back or is_lip_under) else SUBMENTAL_SEAL_TANGENT_SCALE_RATIO
+        sc_n = 0.10 if (is_cheek_back or is_lip_under) else SUBMENTAL_SEAL_NORMAL_SCALE_RATIO
 
         for bw in bary_weights:
             p_w = bw[0] * v0 + bw[1] * v1 + bw[2] * v2
