@@ -67,12 +67,16 @@ LAMBDA_ORAL_SH_LOW = 0.15
 LAMBDA_LIP_EYELID_SH_HIGH = 0.45
 LAMBDA_EYEBALL_SH_HIGH = 0.08
 LAMBDA_SURFEL_FLAT = 0.22
+LAMBDA_SURFEL_NORMAL = 0.03
 SURFEL_SKIN_MAX_THICKNESS_M = 0.00032
 SURFEL_SKIN_OFFSET_TOL_M = 0.00075
 LAMBDA_ORBIT_EDGE = 0.22
-LAMBDA_ORBIT_LPIPS = 0.05
+LAMBDA_ORBIT_LPIPS = 0.08
 ORBIT_LPIPS_START_ITER = 3_000
+ORBIT_LPIPS_EVERY_N = 2
 ORBIT_LPIPS_CROP_PX = 256
+METRIC_CLAMP_INTERVAL = 10
+LOG_SYNC_INTERVAL = 50
 LAMBDA_DYN_MOUTH_EDGE = 0.06
 LAMBDA_DYN_EYE_EDGE = 0.00
 LAMBDA_ALPHA = 0.40
@@ -116,11 +120,59 @@ def _preload_orbit_cameras_to_gpu(orbit_cams) -> bool:
             loaded_bytes += int(m_t.numel())
         else:
             cam._cached_mask_u8 = None
+        # Pre-cache spatial weight_map & alpha_weight as uint8 on GPU (zero per-iter pow/cos!)
+        h_c, w_c = int(cam.image_height), int(cam.image_width)
+        w_map = _build_spatial_weight_map(cam, h_c, w_c)
+        w_u8 = (w_map.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+        cam._cached_weight_u8 = w_u8
+        loaded_bytes += int(w_u8.numel())
+        if cam._cached_mask_u8 is not None:
+            a_map = _build_alpha_weight_map(cam, h_c, w_c)
+            a_u8 = (a_map.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+            cam._cached_alpha_w_u8 = a_u8
+            loaded_bytes += int(a_u8.numel())
+        else:
+            cam._cached_alpha_w_u8 = None
     print(
-        f"[VRAMCache] Preloaded {len(orbit_cams)} orbit views + masks into GPU VRAM "
+        f"[VRAMCache] Preloaded {len(orbit_cams)} orbit views + masks + weight maps into GPU VRAM "
         f"({loaded_bytes / (1024**2):.1f} MiB)"
     )
     return True
+
+
+def _preload_dynamic_weight_maps_to_gpu(
+    dynamic_cams,
+) -> dict[int, tuple[torch.Tensor, torch.Tensor | None]]:
+    """Cache quarter-res spatial + alpha weight maps in main-process GPU dict (~650 MiB)."""
+    cache: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
+    if not dynamic_cams or not torch.cuda.is_available():
+        return cache
+    total_vram = torch.cuda.get_device_properties(0).total_memory
+    if total_vram < 14 * (1024**3):
+        return cache
+    loaded_bytes = 0
+    for cam in dynamic_cams:
+        ts_key = int(getattr(cam, "timestep", -1))
+        if ts_key <= 0:
+            continue
+        h_q = max(64, int(cam.image_height) // 4)
+        w_q = max(64, int(cam.image_width) // 4)
+        w_u8 = (_build_spatial_weight_map(cam, h_q, w_q).clamp(0.0, 1.0) * 255.0).round().to(
+            torch.uint8
+        )
+        loaded_bytes += int(w_u8.numel())
+        a_u8: torch.Tensor | None = None
+        if getattr(cam, "mask_path", None) is not None:
+            a_u8 = (_build_alpha_weight_map(cam, h_q, w_q).clamp(0.0, 1.0) * 255.0).round().to(
+                torch.uint8
+            )
+            loaded_bytes += int(a_u8.numel())
+        cache[ts_key] = (w_u8, a_u8)
+    print(
+        f"[VRAMCache] Preloaded {len(cache)} dynamic quarter-res weight maps into GPU VRAM "
+        f"({loaded_bytes / (1024**2):.1f} MiB)"
+    )
+    return cache
 
 
 def _get_pixel_grid(height: int, width: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -487,6 +539,7 @@ def training(
             f"(weight range [{min(dyn_weights):.2f}, {max(dyn_weights):.2f}])"
         )
         orbit_vram_cached = _preload_orbit_cameras_to_gpu(orbit_cams)
+        dyn_weight_cache = _preload_dynamic_weight_maps_to_gpu(dynamic_cams)
         if orbit_vram_cached:
             loader_orbit = None
             iter_orbit = None
@@ -504,9 +557,10 @@ def training(
             CameraDataset(dynamic_cams),
             batch_size=None,
             sampler=dyn_sampler,
-            num_workers=4,
+            num_workers=6,
             pin_memory=True,
             persistent_workers=True,
+            prefetch_factor=4,
         )
         iter_dynamic = iter(loader_dynamic)
         loader_camera_train = None
@@ -525,6 +579,7 @@ def training(
         loader_dynamic = None
         iter_orbit = None
         iter_dynamic = None
+        dyn_weight_cache = {}
 
     # Instantiate frozen VGG-LPIPS ONCE for sharp eye-level orbit pore/brow perceptual loss
     lpips_criterion = None
@@ -538,11 +593,17 @@ def training(
             print(f"[Train] Warning: VGG-LPIPS unavailable ({_exc}); continuing without LPIPS")
             lpips_criterion = None
 
+    import json as _json
+    import time as _time
+
     ema_loss_for_log = 0.0
+    train_wall_t0 = _time.perf_counter()
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
     for iteration in range(first_iter, opt.iterations + 1):
-        if network_gui.conn is None:
+        if network_gui.conn is None and (iteration == first_iter or iteration % 500 == 0):
             network_gui.try_connect()
         while network_gui.conn is not None:
             try:
@@ -648,20 +709,49 @@ def training(
         if cached_rgb_u8 is not None:
             gt_image = cached_rgb_u8.float().div_(255.0)
         else:
-            gt_image = viewpoint_cam.original_image.cuda()
+            gt_image = viewpoint_cam.original_image.cuda(non_blocking=True)
         img_h, img_w = int(image.shape[1]), int(image.shape[2])
-        weight_map = _build_spatial_weight_map(viewpoint_cam, img_h, img_w)
+        cached_w_u8 = getattr(viewpoint_cam, "_cached_weight_u8", None)
+        dyn_cached_pair = dyn_weight_cache.get(int(getattr(viewpoint_cam, "timestep", -1)))
+        cached_wq_u8 = dyn_cached_pair[0] if dyn_cached_pair is not None else None
+        if cached_w_u8 is not None and cached_w_u8.shape[1] == img_h and cached_w_u8.shape[2] == img_w:
+            weight_map = cached_w_u8.float().div_(255.0)
+        elif cached_wq_u8 is not None:
+            weight_map = F.interpolate(
+                cached_wq_u8.unsqueeze(0).float().div_(255.0),
+                size=(img_h, img_w),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0)
+        else:
+            weight_map = _build_spatial_weight_map(viewpoint_cam, img_h, img_w)
 
         losses = {}
         if has_fg_mask:
             if cached_mask_u8 is not None:
                 alpha_m = cached_mask_u8.float().div_(255.0)
             else:
-                alpha_m = viewpoint_cam.gt_alpha_mask.cuda()
+                alpha_m = viewpoint_cam.gt_alpha_mask.cuda(non_blocking=True)
             fg_premult = (gt_image - (1.0 - alpha_m)).clamp(0.0, 1.0)
             gt_image = fg_premult + bg_iter[:, None, None] * (1.0 - alpha_m)
             if render_pkg.get("alpha") is not None:
-                alpha_weight = _build_alpha_weight_map(viewpoint_cam, img_h, img_w)
+                cached_aw_u8 = getattr(viewpoint_cam, "_cached_alpha_w_u8", None)
+                cached_awq_u8 = dyn_cached_pair[1] if dyn_cached_pair is not None else None
+                if (
+                    cached_aw_u8 is not None
+                    and cached_aw_u8.shape[1] == img_h
+                    and cached_aw_u8.shape[2] == img_w
+                ):
+                    alpha_weight = cached_aw_u8.float().div_(255.0)
+                elif cached_awq_u8 is not None:
+                    alpha_weight = F.interpolate(
+                        cached_awq_u8.unsqueeze(0).float().div_(255.0),
+                        size=(img_h, img_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
+                else:
+                    alpha_weight = _build_alpha_weight_map(viewpoint_cam, img_h, img_w)
                 alpha_w_sum = alpha_weight.sum().clamp_min(64.0)
                 losses["alpha"] = (
                     ((render_pkg["alpha"] - alpha_m).abs() * alpha_weight).sum()
@@ -716,6 +806,7 @@ def training(
                                 key == "face_box"
                                 and lpips_criterion is not None
                                 and iteration >= ORBIT_LPIPS_START_ITER
+                                and (iteration % ORBIT_LPIPS_EVERY_N == 0)
                                 and orbit_az_abs <= 80.0
                                 and orbit_sharp >= 0.35
                             ):
@@ -744,10 +835,10 @@ def training(
                                     g_crop = gt_image[
                                         :, ry0 : ry0 + ch, rx0 : rx0 + cw
                                     ].unsqueeze(0)
+                                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                        lpips_val = lpips_criterion(p_crop, g_crop).mean()
                                     losses["lpips"] = (
-                                        lpips_criterion(p_crop, g_crop).mean()
-                                        * LAMBDA_ORBIT_LPIPS
-                                        * orbit_sharp
+                                        lpips_val.float() * LAMBDA_ORBIT_LPIPS * orbit_sharp
                                     )
                         elif (
                             key == "mouth_box"
@@ -768,41 +859,24 @@ def training(
                     edge_accum / max(1.0, roi_weight_total)
                 ) * LAMBDA_ORBIT_EDGE
 
-        if gaussians.binding is not None and visibility_filter.any():
+        if gaussians.binding is not None:
+            # Run v6.2 branchless visibility masking (zero boolean-indexing CPU-GPU syncs!)
+            vis_f = visibility_filter.to(gaussians._xyz.dtype)
+            vis_denom = vis_f.sum().clamp_min(1.0)
             if opt.metric_xyz:
-                losses["xyz"] = (
-                    F.relu(
-                        (gaussians._xyz * gaussians.face_scaling[gaussians.binding])[
-                            visibility_filter
-                        ].norm(dim=1)
-                        - opt.threshold_xyz
-                    )
-                    .mean()
-                    * opt.lambda_xyz
-                )
+                xyz_norm = (gaussians._xyz * gaussians.face_scaling[gaussians.binding]).norm(dim=1)
             else:
-                losses["xyz"] = (
-                    F.relu(gaussians._xyz[visibility_filter].norm(dim=1) - opt.threshold_xyz).mean()
-                    * opt.lambda_xyz
-                )
+                xyz_norm = gaussians._xyz.norm(dim=1)
+            losses["xyz"] = (
+                (F.relu(xyz_norm - opt.threshold_xyz) * vis_f).sum() / vis_denom * opt.lambda_xyz
+            )
 
             if opt.lambda_scale != 0:
                 if opt.metric_scale:
-                    losses["scale"] = (
-                        F.relu(gaussians.get_scaling[visibility_filter] - opt.threshold_scale)
-                        .norm(dim=1)
-                        .mean()
-                        * opt.lambda_scale
-                    )
+                    sc_pen = F.relu(gaussians.get_scaling - opt.threshold_scale).norm(dim=1)
                 else:
-                    losses["scale"] = (
-                        F.relu(
-                            torch.exp(gaussians._scaling[visibility_filter]) - opt.threshold_scale
-                        )
-                        .norm(dim=1)
-                        .mean()
-                        * opt.lambda_scale
-                    )
+                    sc_pen = F.relu(torch.exp(gaussians._scaling) - opt.threshold_scale).norm(dim=1)
+                losses["scale"] = (sc_pen * vis_f).sum() / vis_denom * opt.lambda_scale
 
             if opt.lambda_dynamic_offset != 0:
                 losses["dy_off"] = (
@@ -872,13 +946,13 @@ def training(
                 sh_reg = torch.zeros((), dtype=d_sh_high.dtype, device=d_sh_high.device)
                 oral_m = getattr(gaussians, "oral_cavity_face_mask", None)
                 if oral_m is not None and oral_m.numel() > 0:
-                    is_o = oral_m[gaussians.binding]
-                    if is_o.any():
-                        sh_reg = (
-                            sh_reg
-                            + LAMBDA_ORAL_SH_HIGH * d_sh_high[is_o].mean()
-                            + LAMBDA_ORAL_SH_LOW * d_sh_low[is_o].mean()
-                        )
+                    is_o = oral_m[gaussians.binding].to(d_sh_high.dtype)
+                    o_den = is_o.sum().clamp_min(1.0)
+                    sh_reg = (
+                        sh_reg
+                        + LAMBDA_ORAL_SH_HIGH * (d_sh_high * is_o).sum() / o_den
+                        + LAMBDA_ORAL_SH_LOW * (d_sh_low * is_o).sum() / o_den
+                    )
                 lip_m = getattr(gaussians, "lips_tight_face_mask", None)
                 lid_m = getattr(gaussians, "eyelid_face_mask", None)
                 if (lip_m is not None and lip_m.numel() > 0) or (
@@ -889,22 +963,28 @@ def training(
                         is_ll = is_ll | lip_m[gaussians.binding]
                     if lid_m is not None and lid_m.numel() > 0:
                         is_ll = is_ll | lid_m[gaussians.binding]
-                    if is_ll.any():
-                        sh_reg = sh_reg + LAMBDA_LIP_EYELID_SH_HIGH * d_sh_high[is_ll].mean()
+                    ll_f = is_ll.to(d_sh_high.dtype)
+                    sh_reg = (
+                        sh_reg
+                        + LAMBDA_LIP_EYELID_SH_HIGH * (d_sh_high * ll_f).sum() / ll_f.sum().clamp_min(1.0)
+                    )
                 eb_m = getattr(gaussians, "eyeball_face_mask", None)
                 if eb_m is not None and eb_m.numel() > 0:
-                    is_eb = eb_m[gaussians.binding]
-                    if is_eb.any():
-                        sh_reg = sh_reg + LAMBDA_EYEBALL_SH_HIGH * d_sh_high[is_eb].mean()
+                    eb_f = eb_m[gaussians.binding].to(d_sh_high.dtype)
+                    sh_reg = (
+                        sh_reg
+                        + LAMBDA_EYEBALL_SH_HIGH * (d_sh_high * eb_f).sum() / eb_f.sum().clamp_min(1.0)
+                    )
                 losses["frontal_sh"] = sh_reg
 
-            # Flat-surfel skin manifold regularization stays 1.0 (s_w) across ALL static skin so
-            # unlocking central-face appearance never creates geometry floaters or cheek steps!
+            # Flat-surfel skin manifold + normal alignment regularization stays 1.0 (s_w) across
+            # ALL static skin (branchless, zero CPU-GPU syncs!)
             if gaussians.binding is not None and gaussians.face_scaling is not None:
-                min_ws = gaussians.get_scaling.min(dim=1).values
+                sc_all = gaussians.get_scaling
+                min_ws, min_ax = sc_all.min(dim=1)
                 sf_b = gaussians.face_scaling[gaussians.binding].squeeze(-1)
                 surf_h_all = getattr(gaussians, "face_surface_h", None)
-                if surf_h_all is not None and surf_h_all.numel() > int(gaussians.binding.max().item()):
+                if surf_h_all is not None and surf_h_all.numel() == len(gaussians.flame_model.faces):
                     surf_h_b = surf_h_all[gaussians.binding]
                 else:
                     surf_h_b = torch.zeros_like(sf_b)
@@ -912,7 +992,19 @@ def training(
                 surfel_pen = F.relu(min_ws - SURFEL_SKIN_MAX_THICKNESS_M) + F.relu(
                     normal_off_m - SURFEL_SKIN_OFFSET_TOL_M
                 )
-                losses["surfel"] = LAMBDA_SURFEL_FLAT * (s_w * surfel_pen).sum() / s_sum
+                # Align shortest local axis of skin surfels with local triangle normal +Y=(0,1,0)
+                q_n = F.normalize(gaussians._rotation, dim=1)
+                qw, qx, qy, qz = q_n[:, 0], q_n[:, 1], q_n[:, 2], q_n[:, 3]
+                r_y_cols = torch.stack(
+                    (2.0 * (qx * qy + qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qw * qx)),
+                    dim=1,
+                )
+                min_axis_y = r_y_cols.gather(1, min_ax.unsqueeze(1)).squeeze(1).abs()
+                normal_align_pen = 1.0 - min_axis_y
+                losses["surfel"] = (
+                    (s_w * (LAMBDA_SURFEL_FLAT * surfel_pen + LAMBDA_SURFEL_NORMAL * normal_align_pen)).sum()
+                    / s_sum
+                )
 
         losses["total"] = sum([v for _, v in losses.items()])
         losses["total"].backward()
@@ -934,8 +1026,16 @@ def training(
         iter_end.record()
 
         with torch.no_grad():
-            ema_loss_for_log = 0.4 * losses["total"].item() + 0.6 * ema_loss_for_log
-            if iteration % 10 == 0:
+            should_log = (
+                iteration % LOG_SYNC_INTERVAL == 0
+                or iteration == opt.iterations
+                or iteration in testing_iterations
+            )
+            if should_log:
+                tot_val = float(losses["total"].item())
+                ema_loss_for_log = (
+                    tot_val if ema_loss_for_log == 0.0 else (0.4 * tot_val + 0.6 * ema_loss_for_log)
+                )
                 postfix = {"Loss": f"{ema_loss_for_log:.{7}f}"}
                 if "roi" in losses:
                     postfix["roi"] = f"{losses['roi'].item():.{5}f}"
@@ -947,20 +1047,26 @@ def training(
                     postfix["alpha"] = f"{losses['alpha'].item():.{5}f}"
                 postfix["pts"] = str(int(gaussians._xyz.shape[0]))
                 progress_bar.set_postfix(postfix)
-                progress_bar.update(10)
-            if iteration == opt.iterations:
-                progress_bar.close()
+                step_delta = (
+                    (opt.iterations - progress_bar.n)
+                    if iteration == opt.iterations
+                    else min(LOG_SYNC_INTERVAL, opt.iterations - progress_bar.n)
+                )
+                if step_delta > 0:
+                    progress_bar.update(step_delta)
+                if iteration == opt.iterations:
+                    progress_bar.close()
 
-            training_report(
-                tb_writer,
-                iteration,
-                losses,
-                iter_start.elapsed_time(iter_end),
-                testing_iterations,
-                scene,
-                render,
-                (pipe, background),
-            )
+                training_report(
+                    tb_writer,
+                    iteration,
+                    losses,
+                    iter_start.elapsed_time(iter_end),
+                    testing_iterations,
+                    scene,
+                    render,
+                    (pipe, background),
+                )
             if iteration in saving_iterations:
                 if hasattr(gaussians, "apply_metric_safety_clamps"):
                     gaussians.apply_metric_safety_clamps()
@@ -968,8 +1074,10 @@ def training(
                 scene.save(iteration)
 
             if iteration < opt.densify_until_iter:
-                gaussians.max_radii2D[visibility_filter] = torch.max(
-                    gaussians.max_radii2D[visibility_filter], radii[visibility_filter]
+                gaussians.max_radii2D = torch.where(
+                    visibility_filter,
+                    torch.maximum(gaussians.max_radii2D, radii),
+                    gaussians.max_radii2D,
                 )
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
 
@@ -1001,7 +1109,10 @@ def training(
                 if lighting_optimizer is not None:
                     lighting_optimizer.step()
                     lighting_optimizer.zero_grad(set_to_none=True)
-                if hasattr(gaussians, "apply_metric_safety_clamps"):
+                if (
+                    hasattr(gaussians, "apply_metric_safety_clamps")
+                    and (iteration % METRIC_CLAMP_INTERVAL == 0 or iteration == opt.iterations - 1)
+                ):
                     gaussians.apply_metric_safety_clamps()
 
             if iteration in checkpoint_iterations:
@@ -1010,6 +1121,28 @@ def training(
                     (gaussians.capture(), iteration),
                     scene.model_path + "/chkpnt" + str(iteration) + ".pth",
                 )
+
+    wall_s = _time.perf_counter() - train_wall_t0
+    peak_mib = (
+        float(torch.cuda.max_memory_allocated()) / (1024**2) if torch.cuda.is_available() else 0.0
+    )
+    bench = {
+        "iterations": int(opt.iterations),
+        "wall_seconds": round(wall_s, 2),
+        "avg_it_per_sec": round(float(opt.iterations) / max(1e-3, wall_s), 2),
+        "peak_vram_mib": round(peak_mib, 1),
+        "final_inner_splats": int(gaussians._xyz.shape[0]),
+    }
+    print(
+        f"[Benchmark] 3DGS train finished: {bench['wall_seconds']}s "
+        f"({bench['avg_it_per_sec']} it/s), peak VRAM={bench['peak_vram_mib']} MiB, "
+        f"inner_splats={bench['final_inner_splats']:,}"
+    )
+    try:
+        with open(os.path.join(scene.model_path, "training_benchmark.json"), "w") as bf:
+            _json.dump(bench, bf, indent=2)
+    except Exception:
+        pass
 
 
 def prepare_output_and_logger(args):

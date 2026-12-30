@@ -494,6 +494,9 @@ def run_save_only_tracker_cli() -> None:
     from vhap.util.mesh import normalize_image_points
 
     cfg = tyro.cli(BaseTrackingConfig)
+    # Disable heavy periodic matplotlib/.obj media dumps during tracking (saves ~15-20% wall time)
+    if hasattr(cfg, "log") and hasattr(cfg.log, "interval_media"):
+        cfg.log.interval_media = 10_000_000
     tracker = GlobalTracker(cfg)
 
     # Augment STAR 68 landmarks with subpixel open-eye 2D pupils (68=right, 69=left) & reload
@@ -503,16 +506,21 @@ def run_save_only_tracker_cli() -> None:
             cfg=cfg.data,
             img_to_tensor=True,
         )
-        # Re-Load per-point confidence for points 68..69 without zeroing whole frame when open
+        # Cache STAR npz in RAM once per sequence (avoids reopening/unzipping on every __getitem__)
         orig_getitem = tracker.dataset.getitem_single_image
+        lmk_cache: dict[str, NDArray[np.float32]] = {}
 
         def _getitem_with_per_point_pupil_conf(idx_i: int) -> Any:
             item = orig_getitem(idx_i)
             if "lmk2d" in item and int(item["lmk2d"].shape[0]) >= 70:
                 t_idx = int(tracker.dataset.items[idx_i]["timestep_index"])
-                lmk_path = tracker.dataset.get_property_path("landmark2d/STAR", idx_i)
-                with np.load(lmk_path) as lmk_npz:
-                    raw_lmk = np.asarray(lmk_npz["face_landmark_2d"][t_idx], dtype=np.float32)
+                lmk_path = str(tracker.dataset.get_property_path("landmark2d/STAR", idx_i))
+                all_lmk = lmk_cache.get(lmk_path)
+                if all_lmk is None:
+                    with np.load(lmk_path) as lmk_npz:
+                        all_lmk = np.asarray(lmk_npz["face_landmark_2d"], dtype=np.float32)
+                    lmk_cache[lmk_path] = all_lmk
+                raw_lmk = all_lmk[t_idx]
                 if raw_lmk.shape[0] >= 70 and np.all(raw_lmk[:68, :2] >= 0.0):
                     p_conf = np.clip(raw_lmk[68:70, 2], 0.0, 1.0)
                     if isinstance(item["lmk2d"], torch.Tensor):

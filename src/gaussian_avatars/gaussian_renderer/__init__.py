@@ -52,6 +52,20 @@ class SequenceLightingAdapter(nn.Module):
         shade = (1.0 + (splat_normals @ nl)).clamp(0.86, 1.14).unsqueeze(1)
         return ((raw_rgb @ mat.T) * shade + cb.unsqueeze(0)).clamp_min(0.0)
 
+    def forward_image(
+        self,
+        image_chw: torch.Tensor,
+        take_index: int,
+    ) -> torch.Tensor:
+        """Fast 2D image-space per-take ISP affine color + bias adapter (keeps CUDA SH kernel!)."""
+        if take_index <= 0 or take_index >= int(self.delta_color.shape[0]):
+            return image_chw
+        dc = 0.12 * torch.tanh(self.delta_color[take_index])
+        cb = 0.05 * torch.tanh(self.color_bias[take_index])
+        mat = torch.eye(3, device=image_chw.device, dtype=image_chw.dtype) + dc
+        out = torch.einsum("ij,jhw->ihw", mat, image_chw) + cb[:, None, None]
+        return out.clamp_min(0.0)
+
     def regularization_loss(self, take_index: int) -> torch.Tensor:
         if take_index <= 0 or take_index >= int(self.delta_color.shape[0]):
             return self.delta_color.new_zeros(())
@@ -220,7 +234,7 @@ def render(
         all_features = (
             torch.cat([pc.get_features, o_shs], dim=0) if use_outer else pc.get_features
         )
-        if pipe.convert_SHs_python or use_lighting_adapter:
+        if pipe.convert_SHs_python:
             shs_view = all_features.transpose(1, 2).view(-1, 3, (pc.max_sh_degree + 1) ** 2)
             dir_pp = means3D - viewpoint_camera.camera_center.cuda().repeat(
                 all_features.shape[0], 1
@@ -228,23 +242,9 @@ def render(
             dir_pp_normalized = dir_pp / dir_pp.norm(dim=1, keepdim=True).clamp_min(1e-8)
             sh2rgb = eval_sh(pc.active_sh_degree, shs_view, dir_pp_normalized)
             colors_precomp = torch.clamp_min(sh2rgb + 0.5, 0.0)
-            if use_lighting_adapter:
-                if getattr(pc, "binding", None) is not None and getattr(pc, "face_orien_mat", None) is not None:
-                    inner_normals = pc.face_orien_mat[pc.binding, :, 1]
-                else:
-                    inner_normals = F.normalize(inner_xyz, dim=1)
-                if use_outer:
-                    head_center = outer_shell.j1 + outer_shell.t0 + torch.tensor(
-                        [0.0, 0.075, 0.015], device=o_xyz.device, dtype=o_xyz.dtype
-                    )
-                    outer_normals = F.normalize(o_xyz - head_center[None, :], dim=1)
-                    all_normals = torch.cat([inner_normals, outer_normals], dim=0)
-                else:
-                    all_normals = inner_normals
-                colors_precomp = lighting_adapter.forward_splat_colors(
-                    colors_precomp, all_normals.detach(), take_index
-                )
         else:
+            # Always keep fused CUDA SH kernel active (even on dynamic takes with lighting_adapter!)
+            # instead of running eager Python eval_sh over 520k splats on 44% of iterations!
             shs = all_features
     else:
         colors_precomp = override_color
@@ -261,6 +261,8 @@ def render(
     )
     rendered_image, radii_all = _r_out[0], _r_out[1]
     rendered_alpha = _r_out[3] if isinstance(_r_out, tuple) and len(_r_out) >= 4 else None
+    if use_lighting_adapter and lighting_adapter is not None:
+        rendered_image = lighting_adapter.forward_image(rendered_image, take_index)
     radii_inner = radii_all[:n_inner]
 
     return {

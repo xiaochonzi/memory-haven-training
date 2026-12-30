@@ -281,9 +281,8 @@ class FlameGaussianModel(GaussianModel):
             self._scaling.data.clamp_min_(max_axis - float(np.log(max_anisotropy)))
 
             metric_xyz = self._xyz.data * sf_col
-            if (
-                self.face_surface_h is not None
-                and self.face_surface_h.numel() > int(self.binding.max().item())
+            if self.face_surface_h is not None and self.face_surface_h.numel() == len(
+                self.flame_model.faces
             ):
                 surf_h_b = self.face_surface_h[self.binding]
             else:
@@ -316,28 +315,27 @@ class FlameGaussianModel(GaussianModel):
             max_tang = torch.where(is_eyeball, max_eyeball_tangential, max_tang)
             max_tang = torch.where(is_oral, max_oral_tangential, max_tang)
             max_tang = torch.where(is_teeth, max_teeth_tangential, max_tang)
-            over_t = tang > max_tang
-            if over_t.any():
-                t_scale = torch.where(over_t, max_tang / tang, torch.ones_like(tang))
-                metric_xyz[:, 0].mul_(t_scale)
-                metric_xyz[:, 2].mul_(t_scale)
+            t_scale = torch.clamp_max(max_tang / tang, 1.0)
+            metric_xyz[:, 0].mul_(t_scale)
+            metric_xyz[:, 2].mul_(t_scale)
 
             self._xyz.data.copy_(metric_xyz / sf_col)
 
-            # Run v6.1 Partition-of-Unity opacity ceiling on exterior seam-perimeter skin so
-            # frontal grazing views can NEVER build opaque (op->1.0) dark walls in front of
-            # clean frozen outer_shell cheek skin!
+            # Run v6.2 branchless Partition-of-Unity opacity ceiling (zero CPU-GPU syncs!)
             if self.face_w_in is not None and self.face_w_in.numel() > 0:
                 w_bind = self.face_w_in[self.binding]
                 is_seam_ext = (w_bind < 0.75) & (~is_eye) & (~is_eyeball) & (~is_oral) & (~is_teeth)
-                if is_seam_ext.any():
-                    max_pou_op = (1.0 - torch.pow(1.0 - 0.92, w_bind[is_seam_ext].clamp(0.02, 1.0))).clamp(
-                        1e-4, 0.999
+                max_pou_op = (1.0 - torch.pow(1.0 - 0.92, w_bind.clamp(0.02, 1.0))).clamp(
+                    1e-4, 0.999
+                )
+                max_pou_raw = self.inverse_opacity_activation(max_pou_op).unsqueeze(1)
+                self._opacity.data.copy_(
+                    torch.where(
+                        is_seam_ext.unsqueeze(1),
+                        torch.minimum(self._opacity.data, max_pou_raw),
+                        self._opacity.data,
                     )
-                    max_pou_raw = self.inverse_opacity_activation(max_pou_op).unsqueeze(1)
-                    self._opacity.data[is_seam_ext] = torch.minimum(
-                        self._opacity.data[is_seam_ext], max_pou_raw
-                    )
+                )
 
     def load_meshes(self, train_meshes, test_meshes, tgt_train_meshes, tgt_test_meshes):
         if self.flame_param is None:

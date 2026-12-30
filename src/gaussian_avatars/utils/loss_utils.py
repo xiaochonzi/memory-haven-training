@@ -30,13 +30,16 @@ def create_window(window_size, channel):
     window = Variable(_2D_window.expand(channel, 1, window_size, window_size).contiguous())
     return window
 
+_WINDOW_CACHE: dict[tuple[int, int, torch.device, torch.dtype], torch.Tensor] = {}
+
+
 def ssim(img1, img2, window_size=11, size_average=True):
     channel = img1.size(-3)
-    window = create_window(window_size, channel)
-
-    if img1.is_cuda:
-        window = window.cuda(img1.get_device())
-    window = window.type_as(img1)
+    key = (window_size, channel, img1.device, img1.dtype)
+    window = _WINDOW_CACHE.get(key)
+    if window is None:
+        window = create_window(window_size, channel).to(device=img1.device, dtype=img1.dtype)
+        _WINDOW_CACHE[key] = window
 
     return _ssim(img1, img2, window, window_size, channel, size_average)
 
