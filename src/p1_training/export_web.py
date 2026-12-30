@@ -76,6 +76,17 @@ ORAL_DOME_LOWER_DROP_M: float = 0.012
 ORAL_DOME_SPLAT_SCALE_M: float = 0.0026
 ORAL_DOME_OPACITY: float = 0.97
 ORAL_DOME_RGB: tuple[float, float, float] = (0.055, 0.020, 0.020)
+SUBMENTAL_SPARSE_FACE_OPACITY_THRESH: float = 2.6
+SUBMENTAL_EMPTY_FACE_OPACITY_THRESH: float = 0.55
+SUBMENTAL_SEAL_OPACITY_EMPTY: float = 0.94
+SUBMENTAL_SEAL_OPACITY_BACKING: float = 0.88
+SUBMENTAL_SEAL_TANGENT_SCALE_RATIO: float = 0.78
+SUBMENTAL_SEAL_NORMAL_SCALE_RATIO: float = 0.16
+SUBMENTAL_SEAL_BACKING_OFFSET_RATIO: float = -0.16
+SUBMENTAL_SKIN_LUMA_MIN: float = 0.34
+SUBMENTAL_SKIN_LUMA_MAX: float = 0.78
+SUBMENTAL_SKIN_WARMTH_MIN: float = 0.03
+SUBMENTAL_KNN_K: int = 32
 MAX_EXPORT_TANGENTIAL_M: float = 0.0085
 NECK_NOD_DAMPING: float = 0.55
 MAX_NECK_NOD_RAD: float = 0.115
@@ -586,6 +597,326 @@ def build_oral_cavity_dome_splats(
     return local_xyz, local_rot, local_scale, opacity, dc, sh_rest, binding
 
 
+def build_submental_chin_seal_splats(
+    *,
+    v_world0: NDArray[np.float64],
+    base_faces: NDArray[np.int32],
+    lbs_weights: NDArray[np.float64],
+    existing_local_xyz: NDArray[np.float32],
+    existing_opacity: NDArray[np.float32],
+    existing_dc: NDArray[np.float32],
+    existing_binding: NDArray[np.int32],
+    all_faces: NDArray[np.int32] | None = None,
+) -> tuple[
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.int32],
+]:
+    """Synthesize watertight FLAME-bound surfels sealing sparse chin/submental & under-lip gaps.
+
+    Low-angle upward views (``pitch = -25..-45 deg``) look directly at the downward-facing chin
+    underside and lower-lip crease, which are self-occluded in eye-level talking takes and sit
+    right across the P0 outer-shell carve boundary. Any sparse/empty FLAME chin triangle lets the
+    carved void or dark ``lip_inside`` mucosa bleed through as black spots.
+
+    Args:
+        v_world0: Neutral posed FLAME vertices of shape ``(V, 3)`` in upright world meters.
+        base_faces: Base FLAME-2023 triangle indices of shape ``(F_base, 3)``.
+        lbs_weights: FLAME LBS skinning weights of shape ``(V, J)``.
+        existing_local_xyz: Existing splat local positions ``(N, 3)``.
+        existing_opacity: Existing splat opacities ``(N,)`` in ``[0, 1]``.
+        existing_dc: Existing splat raw SH0 DC coefficients ``(N, 3)``.
+        existing_binding: Existing splat face bindings ``(N,)``.
+        all_faces: Optional extended face table including outer anchors for world projection.
+
+    Returns:
+        Tuple ``(local_xyz, local_rot_wxyz, local_scale, opacity, dc, sh_rest_cm, binding)``
+        bound to native base FLAME triangles (< 9976) so they deform rigidly with jaw articulation.
+    """
+    n_base_f = min(int(base_faces.shape[0]), 9976)
+    f_base = base_faces[:n_base_f]
+    f_centers, f_mats, f_scales = compute_triangle_frames(v_world0, f_base)
+    topo = resolve_topology_for_mesh(f_base, lbs_weights.astype(np.float64))
+
+    faces_ref = all_faces if all_faces is not None else f_base
+    ref_centers, ref_mats, ref_scales = compute_triangle_frames(v_world0, faces_ref)
+    valid_b = (existing_binding >= 0) & (existing_binding < len(faces_ref))
+    b_safe = np.where(valid_b, existing_binding, 0)
+    ex_wxyz = ref_centers[b_safe] + np.einsum(
+        "nij,nj->ni",
+        ref_mats[b_safe],
+        existing_local_xyz.astype(np.float64) * ref_scales[b_safe, None],
+    )
+    ex_rgb = np.clip(0.5 + float(SH0_C0) * existing_dc.astype(np.float64), 0.0, 1.0)
+    ex_luma = 0.299 * ex_rgb[:, 0] + 0.587 * ex_rgb[:, 1] + 0.114 * ex_rgb[:, 2]
+
+    inner_m = (existing_binding >= 0) & (existing_binding < n_base_f)
+    face_op = np.bincount(
+        existing_binding[inner_m],
+        weights=existing_opacity[inner_m].astype(np.float64),
+        minlength=n_base_f,
+    )
+
+    lip_v = v_world0[list(LIP_INSIDE_RING_LOWER_VIDS)]
+    lip_bot_y = float(lip_v[:, 1].min())
+    lip_mid_y = float(0.5 * (v_world0[list(LIP_INSIDE_RING_UPPER_VIDS), 1].max() + lip_bot_y))
+    lip_cx = float(0.5 * (lip_v[:, 0].min() + lip_v[:, 0].max()))
+
+    jaw_v_mask = (lbs_weights[: len(v_world0), 2] > 0.35) & (
+        np.abs(v_world0[:, 0] - lip_cx) < 0.030
+    )
+    chin_bot_y = (
+        float(v_world0[jaw_v_mask, 1].min()) if np.any(jaw_v_mask) else float(lip_bot_y - 0.045)
+    )
+    neck_z_min = float(v_world0[jaw_v_mask, 2].min() - 0.015) if np.any(jaw_v_mask) else -0.025
+    jaw_half_w = 0.068
+
+    ex_is_ext_skin = np.zeros(len(existing_binding), dtype=np.bool_)
+    ex_is_ext_skin[inner_m] = topo.exterior_skin_faces[existing_binding[inner_m]]
+    ex_is_clean_outer = (
+        (existing_binding >= n_base_f)
+        & (ex_wxyz[:, 1] < lip_bot_y + 0.020)
+        & (ex_wxyz[:, 1] > chin_bot_y - 0.045)
+        & (ex_wxyz[:, 2] > neck_z_min - 0.010)
+        & (np.abs(ex_wxyz[:, 0] - lip_cx) < jaw_half_w + 0.015)
+    )
+    clean_skin = (
+        (ex_is_ext_skin | ex_is_clean_outer)
+        & (existing_opacity > 0.15)
+        & (ex_luma >= SUBMENTAL_SKIN_LUMA_MIN)
+        & (ex_luma <= SUBMENTAL_SKIN_LUMA_MAX)
+        & ((ex_rgb[:, 0] - ex_rgb[:, 2]) >= SUBMENTAL_SKIN_WARMTH_MIN)
+    )
+    if int(np.sum(clean_skin)) < 32:
+        empty_f = np.zeros((0, 3), dtype=np.float32)
+        return (
+            empty_f,
+            np.zeros((0, 4), dtype=np.float32),
+            empty_f,
+            np.zeros((0,), dtype=np.float32),
+            empty_f,
+            np.zeros((0, 45), dtype=np.float32),
+            np.zeros((0,), dtype=np.int32),
+        )
+
+    skin_pts = ex_wxyz[clean_skin]
+    skin_rgb = ex_rgb[clean_skin]
+    skin_tree = cKDTree(skin_pts)
+
+    excluded = topo.eyeball_faces | topo.eyelid_faces | topo.inner_mouth_faces | topo.teeth_faces
+    f_normals = f_mats[:, :, 1]
+    in_lower_box = (
+        (f_centers[:, 1] < lip_bot_y + 0.005)
+        & (f_centers[:, 1] > chin_bot_y - 0.025)
+        & (f_centers[:, 2] > neck_z_min)
+        & (np.abs(f_centers[:, 0] - lip_cx) < jaw_half_w)
+    )
+    chin_seal_mask = (
+        topo.exterior_skin_faces
+        & (~excluded)
+        & in_lower_box
+        & (face_op < SUBMENTAL_SPARSE_FACE_OPACITY_THRESH)
+    )
+    under_lip_mask = (
+        topo.lips_tight_faces
+        & (~topo.inner_mouth_faces)
+        & (f_centers[:, 1] < lip_mid_y - 0.003)
+        & (f_normals[:, 1] < 0.15)
+        & (np.abs(f_centers[:, 0] - lip_cx) < 0.032)
+    )
+    target_fids = np.where(chin_seal_mask | under_lip_mask)[0]
+    if len(target_fids) == 0:
+        empty_f = np.zeros((0, 3), dtype=np.float32)
+        return (
+            empty_f,
+            np.zeros((0, 4), dtype=np.float32),
+            empty_f,
+            np.zeros((0,), dtype=np.float32),
+            empty_f,
+            np.zeros((0, 45), dtype=np.float32),
+            np.zeros((0,), dtype=np.int32),
+        )
+
+    bary_weights = np.array(
+        [
+            [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+            [0.58, 0.21, 0.21],
+            [0.21, 0.58, 0.21],
+            [0.21, 0.21, 0.58],
+        ],
+        dtype=np.float64,
+    )
+
+    lxyz_list: list[NDArray[np.float64]] = []
+    lscale_list: list[NDArray[np.float64]] = []
+    op_list: list[float] = []
+    wpos_list: list[NDArray[np.float64]] = []
+    nrm_y_list: list[float] = []
+    bind_list: list[int] = []
+
+    for fid_np in target_fids:
+        fid = int(fid_np)
+        v0, v1, v2 = v_world0[f_base[fid, 0]], v_world0[f_base[fid, 1]], v_world0[f_base[fid, 2]]
+        c_f = f_centers[fid]
+        r_f = f_mats[fid]
+        sf = float(max(f_scales[fid], 1e-5))
+        is_empty = float(face_op[fid]) < SUBMENTAL_EMPTY_FACE_OPACITY_THRESH
+        is_lip_under = bool(under_lip_mask[fid])
+
+        normal_off = 0.0 if (is_empty and not is_lip_under) else SUBMENTAL_SEAL_BACKING_OFFSET_RATIO
+        op_val = SUBMENTAL_SEAL_OPACITY_EMPTY if is_empty else SUBMENTAL_SEAL_OPACITY_BACKING
+        sc_t = SUBMENTAL_SEAL_TANGENT_SCALE_RATIO * (0.85 if is_lip_under else 1.0)
+        sc_n = SUBMENTAL_SEAL_NORMAL_SCALE_RATIO
+
+        for bw in bary_weights:
+            p_w = bw[0] * v0 + bw[1] * v1 + bw[2] * v2
+            p_loc = ((p_w - c_f) @ r_f) / sf
+            p_loc[1] = normal_off
+            p_w_off = c_f + (r_f @ (p_loc * sf))
+            lxyz_list.append(p_loc)
+            lscale_list.append(np.array([sc_t, sc_n, sc_t], dtype=np.float64))
+            op_list.append(op_val)
+            wpos_list.append(p_w_off)
+            nrm_y_list.append(float(f_normals[fid, 1]))
+            bind_list.append(fid)
+
+    pts_q = np.asarray(wpos_list, dtype=np.float64)
+    k_use = min(SUBMENTAL_KNN_K, len(skin_pts))
+    _, nn_idx = skin_tree.query(pts_q, k=k_use)
+    if nn_idx.ndim == 1:
+        nn_idx = nn_idx[:, None]
+    med_rgb = np.median(skin_rgb[nn_idx], axis=1)
+    nrm_y_arr = np.asarray(nrm_y_list, dtype=np.float64)
+    shade = (0.94 + 0.08 * np.clip(nrm_y_arr, -1.0, 0.0))[:, None]
+    seal_rgb = np.clip(med_rgb * shade, 0.0, 1.0).astype(np.float32)
+
+    n_seal = len(bind_list)
+    local_xyz_out = np.asarray(lxyz_list, dtype=np.float32)
+    local_rot_out = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_seal, 1))
+    local_scale_out = np.asarray(lscale_list, dtype=np.float32)
+    opacity_out = np.asarray(op_list, dtype=np.float32)
+    dc_out = ((seal_rgb - 0.5) / float(SH0_C0)).astype(np.float32)
+    sh_rest_out = np.zeros((n_seal, 45), dtype=np.float32)
+    binding_out = np.asarray(bind_list, dtype=np.int32)
+    return (
+        local_xyz_out,
+        local_rot_out,
+        local_scale_out,
+        opacity_out,
+        dc_out,
+        sh_rest_out,
+        binding_out,
+    )
+
+
+def sanitize_submental_dark_outliers(
+    *,
+    v_world0: NDArray[np.float64],
+    base_faces: NDArray[np.int32],
+    lbs_weights: NDArray[np.float64],
+    local_xyz: NDArray[np.float32],
+    opacity: NDArray[np.float32],
+    dc: NDArray[np.float32],
+    sh_rest_cm: NDArray[np.float32],
+    binding: NDArray[np.int32],
+    all_faces: NDArray[np.int32],
+    inner_count: int,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+    """Replace dark background-contaminated chin/under-lip skin smudges with local clean skin.
+
+    Eye-level talking takes cannot observe the shadowed underside of the lower lip and submental
+    chin, leaving ~500 dark (luma ~0.17) exterior-skin splats and ~150 dark outer-shell floaters
+    that appear as beard-like smudges when pitching up (``pitch = -30..-45 deg``). This helper
+    strictly targets ``exterior_skin_faces`` below the lower lip (never touching vermilion lips,
+    moles above the upper lip, inner mouth, teeth, eyebrows, or hair) and recolors dark smudges
+    via 3D k-NN median over neighboring clean warm skin splats.
+    """
+    n_base_f = min(int(base_faces.shape[0]), 9976)
+    f_base = base_faces[:n_base_f]
+    topo = resolve_topology_for_mesh(f_base, lbs_weights.astype(np.float64))
+    ref_centers, ref_mats, ref_scales = compute_triangle_frames(v_world0, all_faces)
+    b_safe = np.clip(binding, 0, len(all_faces) - 1)
+    wxyz = ref_centers[b_safe] + np.einsum(
+        "nij,nj->ni",
+        ref_mats[b_safe],
+        local_xyz.astype(np.float64) * ref_scales[b_safe, None],
+    )
+    rgb = np.clip(0.5 + float(SH0_C0) * dc.astype(np.float64), 0.0, 1.0)
+    luma = 0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]
+
+    lip_v = v_world0[list(LIP_INSIDE_RING_LOWER_VIDS)]
+    lip_bot_y = float(lip_v[:, 1].min())
+    lip_cx = float(0.5 * (lip_v[:, 0].min() + lip_v[:, 0].max()))
+    jaw_v_mask = (lbs_weights[: len(v_world0), 2] > 0.35) & (
+        np.abs(v_world0[:, 0] - lip_cx) < 0.030
+    )
+    chin_bot_y = (
+        float(v_world0[jaw_v_mask, 1].min()) if np.any(jaw_v_mask) else float(lip_bot_y - 0.045)
+    )
+
+    inner_m = (binding >= 0) & (binding < n_base_f)
+    is_ext_skin = np.zeros(len(binding), dtype=np.bool_)
+    is_ext_skin[inner_m] = topo.exterior_skin_faces[binding[inner_m]]
+
+    # Clean warm skin reference cloud in the lower face & chin
+    clean_skin = (
+        is_ext_skin
+        & (opacity > 0.15)
+        & (luma >= SUBMENTAL_SKIN_LUMA_MIN)
+        & (luma <= SUBMENTAL_SKIN_LUMA_MAX)
+        & ((rgb[:, 0] - rgb[:, 2]) >= SUBMENTAL_SKIN_WARMTH_MIN)
+        & (wxyz[:, 1] < lip_bot_y + 0.025)
+    )
+    if int(np.sum(clean_skin)) < 32:
+        return opacity, dc, sh_rest_cm
+
+    skin_tree = cKDTree(wxyz[clean_skin])
+    skin_rgb = rgb[clean_skin]
+
+    # 1) Recolor dark contaminated exterior-skin splats strictly below lower lip vermilion
+    in_submental_box = (
+        (wxyz[:, 1] < lip_bot_y - 0.002)
+        & (wxyz[:, 1] > chin_bot_y - 0.025)
+        & (wxyz[:, 2] > 0.015)
+        & (np.abs(wxyz[:, 0] - lip_cx) < 0.052)
+    )
+    dark_inner_skin = is_ext_skin & in_submental_box & (luma < 0.36) & (opacity > 0.04)
+
+    dc_out = dc.copy()
+    sh_out = sh_rest_cm.copy()
+    op_out = opacity.copy()
+
+    if np.any(dark_inner_skin):
+        k_use = min(SUBMENTAL_KNN_K, len(skin_rgb))
+        _, nn_idx = skin_tree.query(wxyz[dark_inner_skin], k=k_use)
+        if nn_idx.ndim == 1:
+            nn_idx = nn_idx[:, None]
+        med_rgb = np.median(skin_rgb[nn_idx], axis=1) * 0.94
+        dc_out[dark_inner_skin] = ((med_rgb - 0.5) / float(SH0_C0)).astype(np.float32)
+        sh_out[dark_inner_skin] *= 0.25
+
+    # 2) Suppress dark outer-shell floaters strictly inside the front submental chin cavity
+    #    (preserving oral-cavity dome splats which sit above lip_bot_y - 0.012 and behind z < 0.065)
+    is_outer = np.arange(len(binding)) >= inner_count
+    dark_outer_chin = (
+        is_outer
+        & (binding < len(all_faces) - 1)  # never touch oral-cavity dome on last anchor face
+        & (wxyz[:, 1] < lip_bot_y - 0.006)
+        & (wxyz[:, 1] > chin_bot_y - 0.032)
+        & (wxyz[:, 2] > 0.012)
+        & (np.abs(wxyz[:, 0] - lip_cx) < 0.052)
+        & (luma < 0.32)
+    )
+    if np.any(dark_outer_chin):
+        op_out[dark_outer_chin] *= 0.08
+
+    return op_out, dc_out, sh_out
+
+
 def harmonize_trained_inner_with_outer_shell(
     *,
     local_xyz: NDArray[np.float32],
@@ -1056,6 +1387,43 @@ def export_web_bundle(
         num_faces_out = int(faces_out.shape[0])
         if int(base_faces.shape[0]) >= int(FlameTopologyConst.NUM_FACES):
             v_world_out0 = v_shaped_out.astype(np.float64) + t_orbit0.astype(np.float64)[None, :]
+            s_xyz, s_rot, s_sc, s_op, s_dc, s_sh, s_bind = build_submental_chin_seal_splats(
+                v_world0=v_world_out0,
+                base_faces=base_faces,
+                lbs_weights=lbs_weights.astype(np.float64),
+                existing_local_xyz=local_xyz,
+                existing_opacity=opacity,
+                existing_dc=dc,
+                existing_binding=binding,
+                all_faces=faces_out,
+            )
+            if len(s_bind) > 0:
+                inner_n = len(binding) - outer_count
+                local_xyz = np.concatenate(
+                    [local_xyz[:inner_n], s_xyz, local_xyz[inner_n:]], axis=0
+                )
+                rot = np.concatenate([rot[:inner_n], s_rot, rot[inner_n:]], axis=0)
+                local_scale = np.concatenate(
+                    [local_scale[:inner_n], s_sc, local_scale[inner_n:]], axis=0
+                )
+                opacity = np.concatenate([opacity[:inner_n], s_op, opacity[inner_n:]], axis=0)
+                dc = np.concatenate([dc[:inner_n], s_dc, dc[inner_n:]], axis=0)
+                sh_rest_cm = np.concatenate(
+                    [sh_rest_cm[:inner_n], s_sh, sh_rest_cm[inner_n:]], axis=0
+                )
+                binding = np.concatenate([binding[:inner_n], s_bind, binding[inner_n:]], axis=0)
+            opacity, dc, sh_rest_cm = sanitize_submental_dark_outliers(
+                v_world0=v_world_out0,
+                base_faces=base_faces,
+                lbs_weights=lbs_weights.astype(np.float64),
+                local_xyz=local_xyz,
+                opacity=opacity,
+                dc=dc,
+                sh_rest_cm=sh_rest_cm,
+                binding=binding,
+                all_faces=faces_out,
+                inner_count=len(binding) - outer_count,
+            )
             d_xyz, d_rot, d_sc, d_op, d_dc, d_sh, d_bind = build_oral_cavity_dome_splats(
                 v_world0=v_world_out0,
                 faces=faces_out,
