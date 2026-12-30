@@ -152,6 +152,24 @@ class FlameGaussianModel(GaussianModel):
         op_clamped = (
             torch.from_numpy(inner_opacity).float().cuda().unsqueeze(1).clamp(1e-4, 0.9999)
         )
+        # Run v6.4 anatomical oral/teeth ownership: boost unanchored teeth & oral mucosa starter
+        # opacity so real 3D dental-arch splats immediately capture open-mouth gradients instead of
+        # being occluded/hijacked by stretched outer-lip splats.
+        if inner_anchor_w is not None and inner_anchor_w.shape[0] == n_pts:
+            unanchored = torch.from_numpy(inner_anchor_w <= 0.0).to(device="cuda")
+            if self.teeth_face_mask is not None and self.teeth_face_mask.numel() == total_faces:
+                is_t_seed = unanchored & self.teeth_face_mask[binding_t]
+                op_clamped = torch.where(
+                    is_t_seed.unsqueeze(1), torch.clamp_min(op_clamped, 0.58), op_clamped
+                )
+            if (
+                self.oral_cavity_face_mask is not None
+                and self.oral_cavity_face_mask.numel() == total_faces
+            ):
+                is_o_seed = unanchored & self.oral_cavity_face_mask[binding_t]
+                op_clamped = torch.where(
+                    is_o_seed.unsqueeze(1), torch.clamp_min(op_clamped, 0.50), op_clamped
+                )
         op_raw = self.inverse_opacity_activation(op_clamped)
 
         self._xyz = nn.Parameter(torch.from_numpy(inner_xyz).float().cuda().requires_grad_(True))
@@ -215,21 +233,25 @@ class FlameGaussianModel(GaussianModel):
         max_core_skin_world_scale=0.00125,
         max_eye_world_scale=0.0011,
         max_eyeball_world_scale=0.00065,
+        max_lips_world_scale=0.00095,
         max_teeth_world_scale=0.0010,
         max_oral_world_scale=0.0014,
         max_anisotropy=10.0,
         max_eyeball_outward_normal=0.00035,
         max_eye_outward_normal=0.0015,
         max_skin_outward_rel=0.0012,
+        max_lips_outward_rel=0.0008,
         max_teeth_outward_normal=0.0006,
         max_oral_outward_normal=0.0005,
         min_eyeball_inward_normal=-0.0012,
         min_eye_inward_normal=-0.0020,
         min_skin_inward_rel=-0.0022,
+        min_lips_inward_rel=-0.0010,
         min_teeth_inward_normal=-0.0008,
         min_oral_inward_normal=-0.0015,
         max_eyeball_tangential=0.0032,
         max_eye_tangential=0.0040,
+        max_lips_tangential=0.0012,
         max_teeth_tangential=0.0014,
         max_oral_tangential=0.0020,
         max_core_skin_tangential=0.0038,
@@ -263,6 +285,11 @@ class FlameGaussianModel(GaussianModel):
                 if self.teeth_face_mask is not None and self.teeth_face_mask.numel() > 0
                 else zeros_b
             )
+            is_lips = (
+                self.lips_tight_face_mask[self.binding]
+                if self.lips_tight_face_mask is not None and self.lips_tight_face_mask.numel() > 0
+                else zeros_b
+            )
 
             is_core_skin = (
                 self.face_w_in[self.binding] >= 0.85
@@ -270,6 +297,7 @@ class FlameGaussianModel(GaussianModel):
                 else zeros_b
             )
             max_ws = torch.where(is_core_skin, max_core_skin_world_scale, max_skin_world_scale)
+            max_ws = torch.where(is_lips, max_lips_world_scale, max_ws)
             max_ws = torch.where(is_eye, max_eye_world_scale, max_ws)
             max_ws = torch.where(is_eyeball, max_eyeball_world_scale, max_ws)
             max_ws = torch.where(is_oral, max_oral_world_scale, max_ws)
@@ -294,12 +322,14 @@ class FlameGaussianModel(GaussianModel):
             # - Teeth & inner_mouth stay tightly locked to the curved 3D dental arch so monocular
             #   frontal video never scatters depth floaters that shear at oblique Yaw ±30..60°.
             max_out_n = surf_h_b + max_skin_outward_rel
+            max_out_n = torch.where(is_lips, surf_h_b + max_lips_outward_rel, max_out_n)
             max_out_n = torch.where(is_eye, torch.full_like(surf_h_b, max_eye_outward_normal), max_out_n)
             max_out_n = torch.where(is_eyeball, torch.full_like(surf_h_b, max_eyeball_outward_normal), max_out_n)
             max_out_n = torch.where(is_oral, torch.full_like(surf_h_b, max_oral_outward_normal), max_out_n)
             max_out_n = torch.where(is_teeth, torch.full_like(surf_h_b, max_teeth_outward_normal), max_out_n)
 
             min_in_n = surf_h_b + min_skin_inward_rel
+            min_in_n = torch.where(is_lips, surf_h_b + min_lips_inward_rel, min_in_n)
             min_in_n = torch.where(is_eye, torch.full_like(surf_h_b, min_eye_inward_normal), min_in_n)
             min_in_n = torch.where(is_eyeball, torch.full_like(surf_h_b, min_eyeball_inward_normal), min_in_n)
             min_in_n = torch.where(is_oral, torch.full_like(surf_h_b, min_oral_inward_normal), min_in_n)
@@ -311,6 +341,7 @@ class FlameGaussianModel(GaussianModel):
 
             tang = torch.hypot(metric_xyz[:, 0], metric_xyz[:, 2]).clamp_min(1e-8)
             max_tang = torch.where(is_core_skin, max_core_skin_tangential, max_seam_skin_tangential)
+            max_tang = torch.where(is_lips, max_lips_tangential, max_tang)
             max_tang = torch.where(is_eye, max_eye_tangential, max_tang)
             max_tang = torch.where(is_eyeball, max_eyeball_tangential, max_tang)
             max_tang = torch.where(is_oral, max_oral_tangential, max_tang)

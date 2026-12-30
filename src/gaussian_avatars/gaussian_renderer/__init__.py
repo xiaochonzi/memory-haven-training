@@ -16,6 +16,10 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+try:
+    from gsplat import rasterization as _gsplat_rasterization
+except ImportError:
+    _gsplat_rasterization = None
 from roma import quat_product, quat_wxyz_to_xyzw, quat_xyzw_to_wxyz, rotmat_to_unitquat
 from scene import GaussianModel, FlameGaussianModel
 from flame_model.lbs import batch_rodrigues
@@ -197,6 +201,78 @@ def render(
             scales = pc.get_scaling
             rotations = pc.get_rotation
 
+    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+    roi_meta = getattr(viewpoint_camera, "roi_meta", None)
+    take_index = (
+        int(roi_meta.get("take_index", 0))
+        if isinstance(roi_meta, dict) and roi_meta.get("take_index") is not None
+        else 0
+    )
+    use_lighting_adapter = (
+        lighting_adapter is not None and take_index >= 1 and override_color is None
+    )
+
+    if (
+        _gsplat_rasterization is not None
+        and override_color is None
+        and not pipe.compute_cov3D_python
+        and not pipe.convert_SHs_python
+        and scaling_modifier == 1.0
+        and not pipe.debug
+    ):
+        W = int(viewpoint_camera.image_width)
+        H = int(viewpoint_camera.image_height)
+        g_cache = getattr(viewpoint_camera, "_gsplat_cam_cache", None)
+        if g_cache is None:
+            w2c = viewpoint_camera.world_view_transform.transpose(0, 1).cuda().unsqueeze(0)
+            fx = 0.5 * W / tanfovx
+            fy = 0.5 * H / tanfovy
+            K = torch.tensor(
+                [[[fx, 0.0, W * 0.5], [0.0, fy, H * 0.5], [0.0, 0.0, 1.0]]],
+                device="cuda",
+                dtype=torch.float32,
+            )
+            g_cache = (w2c, K)
+            viewpoint_camera._gsplat_cam_cache = g_cache
+        w2c, K = g_cache
+
+        all_features = (
+            torch.cat([pc.get_features, o_shs], dim=0) if use_outer else pc.get_features
+        )
+        colors, alphas, meta = _gsplat_rasterization(
+            means=means3D,
+            quats=rotations,
+            scales=scales,
+            opacities=opacity.squeeze(-1),
+            colors=all_features,
+            viewmats=w2c,
+            Ks=K,
+            width=W,
+            height=H,
+            sh_degree=pc.active_sh_degree,
+            backgrounds=bg_color.unsqueeze(0),
+            packed=False,
+            absgrad=False,
+            eps2d=0.3,
+        )
+        rendered_image = colors[0].permute(2, 0, 1)
+        rendered_alpha = alphas[0].permute(2, 0, 1)
+        means2d = meta["means2d"]
+        if means2d.requires_grad:
+            means2d.retain_grad()
+        means2d._ndc_scale = (W * 0.5, H * 0.5)
+        if use_lighting_adapter and lighting_adapter is not None:
+            rendered_image = lighting_adapter.forward_image(rendered_image, take_index)
+        radii_inner = meta["radii"].squeeze(0)[:n_inner].to(dtype=torch.float32)
+        return {
+            "render": rendered_image,
+            "alpha": rendered_alpha,
+            "viewspace_points": means2d,
+            "visibility_filter": radii_inner > 0,
+            "radii": radii_inner,
+        }
+
     screenspace_points = (
         torch.zeros_like(means3D, dtype=means3D.dtype, requires_grad=True, device="cuda") + 0
     )
@@ -204,9 +280,6 @@ def render(
         screenspace_points.retain_grad()
     except Exception:
         pass
-
-    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
-    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
 
     raster_settings = GaussianRasterizationSettings(
         image_height=int(viewpoint_camera.image_height),
@@ -227,15 +300,6 @@ def render(
 
     shs = None
     colors_precomp = None
-    roi_meta = getattr(viewpoint_camera, "roi_meta", None)
-    take_index = (
-        int(roi_meta.get("take_index", 0))
-        if isinstance(roi_meta, dict) and roi_meta.get("take_index") is not None
-        else 0
-    )
-    use_lighting_adapter = (
-        lighting_adapter is not None and take_index >= 1 and override_color is None
-    )
     if override_color is None:
         all_features = (
             torch.cat([pc.get_features, o_shs], dim=0) if use_outer else pc.get_features

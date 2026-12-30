@@ -586,6 +586,19 @@ class GaussianModel:
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         n_inner = self._xyz.shape[0]
-        grad_slice = viewspace_point_tensor.grad[:n_inner]
-        self.xyz_gradient_accum[update_filter] += torch.norm(grad_slice[update_filter,:2], dim=-1, keepdim=True)
+        raw_grad = viewspace_point_tensor.grad
+        if raw_grad is None:
+            return
+        if raw_grad.ndim == 3:
+            raw_grad = raw_grad.squeeze(0)
+        grad_xy = raw_grad[:n_inner, :2]
+        ndc_scale = getattr(viewspace_point_tensor, "_ndc_scale", None)
+        if ndc_scale is not None:
+            sx, sy = ndc_scale
+            gx = grad_xy[update_filter, 0] * sx
+            gy = grad_xy[update_filter, 1] * sy
+            gnorm = torch.hypot(gx, gy).unsqueeze(-1)
+        else:
+            gnorm = torch.norm(grad_xy[update_filter], dim=-1, keepdim=True)
+        self.xyz_gradient_accum[update_filter] += gnorm
         self.denom[update_filter] += 1
