@@ -30,7 +30,12 @@ from p1_training.enums import (
     WebAssetFormat,
     WebBinaryMagic,
 )
-from p1_training.flame_topology import resolve_topology_for_mesh
+from p1_training.flame_topology import (
+    LIP_INSIDE_RING_LOWER_VIDS,
+    LIP_INSIDE_RING_UPPER_VIDS,
+    UPPER_TEETH_FACE_START,
+    resolve_topology_for_mesh,
+)
 from p1_training.outer_shell import (
     SH0_C0,
     OuterShellBundle,
@@ -63,6 +68,14 @@ PERIMETER_WHITE_MATTE_LUMA_MIN: float = 0.96
 PERIMETER_WHITE_MATTE_SAT_MAX: float = 0.05
 PERIMETER_OUTSIDE_W_CUTOFF: float = 0.02
 PERIMETER_MANIFOLD_WEIGHT_MAX: float = 0.92
+ORAL_DOME_ANCHOR_FACE_OFFSET: int = 7
+ORAL_DOME_WIDTH_RATIO: float = 0.72
+ORAL_DOME_RECESS_M: float = 0.006
+ORAL_DOME_DEPTH_M: float = 0.018
+ORAL_DOME_LOWER_DROP_M: float = 0.012
+ORAL_DOME_SPLAT_SCALE_M: float = 0.0026
+ORAL_DOME_OPACITY: float = 0.97
+ORAL_DOME_RGB: tuple[float, float, float] = (0.055, 0.020, 0.020)
 MAX_EXPORT_TANGENTIAL_M: float = 0.0085
 NECK_NOD_DAMPING: float = 0.55
 MAX_NECK_NOD_RAD: float = 0.115
@@ -488,6 +501,89 @@ def load_trained_inner_ply_numpy(
     bind_field = "binding_0" if "binding_0" in field_names else "binding"
     binding = np.rint(np.asarray(verts[bind_field], dtype=np.float64)).astype(np.int32)
     return local_xyz, rot, local_scale, opacity, dc, sh_rest_cm, binding
+
+
+def build_oral_cavity_dome_splats(
+    *,
+    v_world0: NDArray[np.float64],
+    faces: NDArray[np.int32],
+    anchor_face_id: int | None = None,
+) -> tuple[
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.int32],
+]:
+    """Synthesize a recessed matte oral-cavity back-wall dome sealing FLAME's open throat void.
+
+    FLAME-2023 has no throat back-wall triangles between the upper and lower lip collars, so
+    oblique open-mouth rays (``Yaw ±30..60 deg``) pass straight through the open mouth and expose
+    the beige inside surface of the opposite cheek. This helper places ~240 opaque matte mucosa
+    splats strictly behind the dental arch and strictly inside the inner-lip commissure width
+    (zero cheek/lip protrusion on closed neutral frames), bound to a rigid head-attached triangle
+    (outer head anchor when present, else upper-teeth labial face) so it moves rigidly with the
+    head without jaw or expression distortion.
+
+    Args:
+        v_world0: Neutral posed FLAME vertices of shape ``(V, 3)`` in upright world meters.
+        faces: FLAME (optionally outer-extended) triangle indices of shape ``(F, 3)``.
+        anchor_face_id: Optional explicit rigid head-anchor triangle index; defaults to the last
+            outer head-rigid anchor when ``len(faces) > FlameTopologyConst.NUM_FACES``, else a
+            center upper-teeth labial face.
+
+    Returns:
+        Tuple ``(local_xyz, local_rot_wxyz, local_scale, opacity, dc, sh_rest_cm, binding)``
+        ready to append after the outer shell (preserving the inner SH3 contiguous prefix).
+    """
+    n_faces = int(faces.shape[0])
+    if anchor_face_id is not None:
+        anchor_fid = int(anchor_face_id)
+    elif n_faces > int(FlameTopologyConst.NUM_FACES):
+        # Last outer anchor triangle has head_weight == 1.0 (100% rigid with skull/neck)
+        anchor_fid = n_faces - 1
+    else:
+        anchor_fid = min(UPPER_TEETH_FACE_START + ORAL_DOME_ANCHOR_FACE_OFFSET, n_faces - 1)
+    f_centers, f_mats, f_scales = compute_triangle_frames(v_world0, faces)
+    c0 = f_centers[anchor_fid]
+    r_f = f_mats[anchor_fid]
+    sf = float(max(f_scales[anchor_fid], 1e-5))
+
+    lip_up = v_world0[list(LIP_INSIDE_RING_UPPER_VIDS)]
+    lip_lo = v_world0[list(LIP_INSIDE_RING_LOWER_VIDS)]
+    x_min = float(min(lip_up[:, 0].min(), lip_lo[:, 0].min()))
+    x_max = float(max(lip_up[:, 0].max(), lip_lo[:, 0].max()))
+    cx = 0.5 * (x_min + x_max)
+    half_w = 0.5 * (x_max - x_min)
+    rx = max(0.008, half_w * ORAL_DOME_WIDTH_RATIO)
+    y_top = float(lip_up[:, 1].max() + 0.002)
+    y_bot = float(lip_lo[:, 1].min() - ORAL_DOME_LOWER_DROP_M)
+    z_front = float(min(lip_up[:, 2].min(), lip_lo[:, 2].min()) - ORAL_DOME_RECESS_M)
+
+    pts_list: list[list[float]] = []
+    for y_val in np.linspace(y_bot, y_top, 11):
+        for theta in np.linspace(-np.pi * 0.50, np.pi * 0.50, 17):
+            x_val = cx + rx * float(np.sin(theta))
+            z_val = z_front - ORAL_DOME_DEPTH_M * float(np.cos(theta))
+            pts_list.append([x_val, float(y_val), z_val])
+    for x_val in np.linspace(cx - rx * 0.85, cx + rx * 0.85, 7):
+        for z_val in np.linspace(z_front - ORAL_DOME_DEPTH_M, z_front - 0.003, 4):
+            pts_list.append([float(x_val), y_bot, float(z_val)])
+            pts_list.append([float(x_val), y_top, float(z_val)])
+
+    pts_w = np.asarray(pts_list, dtype=np.float64)
+    n_dome = int(pts_w.shape[0])
+    local_xyz = (((pts_w - c0[None, :]) @ r_f) / sf).astype(np.float32)
+    local_rot = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (n_dome, 1))
+    local_scale = np.full((n_dome, 3), ORAL_DOME_SPLAT_SCALE_M / sf, dtype=np.float32)
+    opacity = np.full((n_dome,), ORAL_DOME_OPACITY, dtype=np.float32)
+    rgb_arr = np.array(ORAL_DOME_RGB, dtype=np.float32)
+    dc = np.tile(((rgb_arr - 0.5) / float(SH0_C0)).astype(np.float32), (n_dome, 1))
+    sh_rest = np.zeros((n_dome, 45), dtype=np.float32)
+    binding = np.full((n_dome,), anchor_fid, dtype=np.int32)
+    return local_xyz, local_rot, local_scale, opacity, dc, sh_rest, binding
 
 
 def harmonize_trained_inner_with_outer_shell(
@@ -958,6 +1054,19 @@ def export_web_bundle(
             faces_out = base_faces
 
         num_faces_out = int(faces_out.shape[0])
+        if int(base_faces.shape[0]) >= int(FlameTopologyConst.NUM_FACES):
+            v_world_out0 = v_shaped_out.astype(np.float64) + t_orbit0.astype(np.float64)[None, :]
+            d_xyz, d_rot, d_sc, d_op, d_dc, d_sh, d_bind = build_oral_cavity_dome_splats(
+                v_world0=v_world_out0,
+                faces=faces_out,
+            )
+            local_xyz = np.concatenate([local_xyz, d_xyz], axis=0)
+            rot = np.concatenate([rot, d_rot], axis=0)
+            local_scale = np.concatenate([local_scale, d_sc], axis=0)
+            opacity = np.concatenate([opacity, d_op], axis=0)
+            dc = np.concatenate([dc, d_dc], axis=0)
+            sh_rest_cm = np.concatenate([sh_rest_cm, d_sh], axis=0)
+            binding = np.concatenate([binding, d_bind], axis=0)
         n_total_splats = int(local_xyz.shape[0])
 
         flame_model_path = paths.web_out_dir / "flame_model.bin"
