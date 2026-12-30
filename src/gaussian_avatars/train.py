@@ -62,8 +62,8 @@ LAMBDA_SEAM_ANCHOR_REST = 0.25
 LAMBDA_SEAM_ANCHOR_OPACITY = 0.45
 LAMBDA_SKIN_SH_HIGH = 0.45
 LAMBDA_CORE_SKIN_SH_HIGH = 0.38
-LAMBDA_ORAL_SH_HIGH = 0.80
-LAMBDA_ORAL_SH_LOW = 0.15
+LAMBDA_ORAL_SH_HIGH = 1.60
+LAMBDA_ORAL_SH_LOW = 0.55
 LAMBDA_LIP_EYELID_SH_HIGH = 0.45
 LAMBDA_EYEBALL_SH_HIGH = 0.08
 LAMBDA_SURFEL_FLAT = 0.22
@@ -960,8 +960,16 @@ def training(
             if gaussians.binding is not None and gaussians._features_rest.shape[1] > 3:
                 sh_reg = torch.zeros((), dtype=d_sh_high.dtype, device=d_sh_high.device)
                 oral_m = getattr(gaussians, "oral_cavity_face_mask", None)
-                if oral_m is not None and oral_m.numel() > 0:
-                    is_o = oral_m[gaussians.binding].to(d_sh_high.dtype)
+                teeth_m = getattr(gaussians, "teeth_face_mask", None)
+                if (oral_m is not None and oral_m.numel() > 0) or (
+                    teeth_m is not None and teeth_m.numel() > 0
+                ):
+                    is_ot = torch.zeros_like(d_sh_high, dtype=torch.bool)
+                    if oral_m is not None and oral_m.numel() > 0:
+                        is_ot = is_ot | oral_m[gaussians.binding]
+                    if teeth_m is not None and teeth_m.numel() > 0:
+                        is_ot = is_ot | teeth_m[gaussians.binding]
+                    is_o = is_ot.to(d_sh_high.dtype)
                     o_den = is_o.sum().clamp_min(1.0)
                     sh_reg = (
                         sh_reg
