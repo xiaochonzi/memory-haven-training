@@ -878,6 +878,9 @@ def sanitize_submental_dark_outliers(
 
     lip_v = v_world0[list(LIP_INSIDE_RING_LOWER_VIDS)]
     lip_bot_y = float(lip_v[:, 1].min())
+    lip_lo_top_y = float(lip_v[:, 1].max())
+    lip_lo_z_min = float(lip_v[:, 2].min())
+    mentolabial_top_y = max(lip_bot_y + 0.008, lip_lo_top_y - 0.005)
     lip_cx = float(0.5 * (lip_v[:, 0].min() + lip_v[:, 0].max()))
     jaw_v_mask = (lbs_weights[: len(v_world0), 2] > 0.35) & (
         np.abs(v_world0[:, 0] - lip_cx) < 0.030
@@ -897,7 +900,7 @@ def sanitize_submental_dark_outliers(
         & (luma >= SUBMENTAL_SKIN_LUMA_MIN)
         & (luma <= SUBMENTAL_SKIN_LUMA_MAX)
         & ((rgb[:, 0] - rgb[:, 2]) >= SUBMENTAL_SKIN_WARMTH_MIN)
-        & (wxyz[:, 1] < lip_bot_y + 0.025)
+        & (wxyz[:, 1] < mentolabial_top_y + 0.025)
     )
     if int(np.sum(clean_skin)) < 32:
         return opacity, dc, sh_rest_cm
@@ -906,8 +909,9 @@ def sanitize_submental_dark_outliers(
     skin_rgb = rgb[clean_skin]
 
     # 1) Recolor dark contaminated exterior-skin splats strictly below lower lip vermilion
+    #    (includes mentolabial fold y < lip_lo_top_y - 5mm, never touching red lips or mouth slit!)
     in_submental_box = (
-        (wxyz[:, 1] < lip_bot_y - 0.002)
+        (wxyz[:, 1] < mentolabial_top_y)
         & (wxyz[:, 1] > chin_bot_y - 0.025)
         & (wxyz[:, 2] > 0.015)
         & (np.abs(wxyz[:, 0] - lip_cx) < 0.052)
@@ -927,20 +931,21 @@ def sanitize_submental_dark_outliers(
         dc_out[dark_inner_skin] = ((med_rgb - 0.5) / float(SH0_C0)).astype(np.float32)
         sh_out[dark_inner_skin] *= 0.25
 
-    # 2) Suppress dark outer-shell floaters strictly inside the front submental chin cavity
-    #    (preserving oral-cavity dome splats which sit above lip_bot_y - 0.012 and behind z < 0.065)
+    # 2) Suppress dark outer-shell floaters inside the front submental chin cavity & mentolabial
+    #    fold (strictly in front of oral-cavity dome z > lip_lo_z_min - 3mm or on non-dome anchors)
     is_outer = np.arange(len(binding)) >= inner_count
+    safe_from_oral_dome = (binding < len(all_faces) - 1) | (wxyz[:, 2] > lip_lo_z_min - 0.003)
     dark_outer_chin = (
         is_outer
-        & (binding < len(all_faces) - 1)  # never touch oral-cavity dome on last anchor face
-        & (wxyz[:, 1] < lip_bot_y - 0.006)
+        & safe_from_oral_dome
+        & (wxyz[:, 1] < mentolabial_top_y)
         & (wxyz[:, 1] > chin_bot_y - 0.032)
         & (wxyz[:, 2] > 0.012)
         & (np.abs(wxyz[:, 0] - lip_cx) < 0.052)
-        & (luma < 0.32)
+        & (luma < 0.34)
     )
     if np.any(dark_outer_chin):
-        op_out[dark_outer_chin] *= 0.08
+        op_out[dark_outer_chin] *= 0.05
 
     return op_out, dc_out, sh_out
 
