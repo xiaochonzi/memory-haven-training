@@ -158,6 +158,19 @@ class OuterShellCoRasterState:
         return posed_xyz, self.head_opacity, self.head_scale_up, posed_quat, self.head_shs
 
 
+def _reduce_gsplat_radii(raw_radii: torch.Tensor) -> torch.Tensor:
+    """Normalize gsplat ``meta['radii']`` across v1.4 ``(C, N)`` and v1.5+ ``(C, N, 2)``.
+
+    gsplat 1.5+ returns 2D per-axis screen-space radii ``(C, N, 2)`` where culled Gaussians
+    have either axis ``<= 0``. Reducing to scalar ``(C, N)`` keeps ``visibility_filter``,
+    ``radii``, ``max_radii2D``, and densification statistics strictly shape-consistent.
+    """
+    if raw_radii.ndim == 3:
+        vis = raw_radii.amin(dim=-1) > 0
+        return torch.where(vis, raw_radii.amax(dim=-1), torch.zeros_like(raw_radii[..., 0]))
+    return raw_radii
+
+
 def render(
     viewpoint_camera,
     pc: Union[GaussianModel, FlameGaussianModel],
@@ -264,7 +277,7 @@ def render(
         means2d._ndc_scale = (W * 0.5, H * 0.5)
         if use_lighting_adapter and lighting_adapter is not None:
             rendered_image = lighting_adapter.forward_image(rendered_image, take_index)
-        radii_inner = meta["radii"].squeeze(0)[:n_inner].to(dtype=torch.float32)
+        radii_inner = _reduce_gsplat_radii(meta["radii"]).squeeze(0)[:n_inner].to(dtype=torch.float32)
         return {
             "render": rendered_image,
             "alpha": rendered_alpha,
@@ -440,7 +453,7 @@ def render_batch(
         if means2d.requires_grad:
             means2d.retain_grad()
         means2d._ndc_scale = (W * 0.5, H * 0.5)
-        radii_batch = meta["radii"][:, :n_inner]
+        radii_batch = _reduce_gsplat_radii(meta["radii"])[:, :n_inner]
         radii_max = radii_batch.amax(dim=0).to(dtype=torch.float32)
         return {
             "render": rendered_images,
