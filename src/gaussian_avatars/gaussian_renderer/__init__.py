@@ -342,3 +342,136 @@ def render(
         "visibility_filter": radii_inner > 0,
         "radii": radii_inner,
     }
+
+
+def render_batch(
+    viewpoint_cameras: list,
+    pc: Union[GaussianModel, FlameGaussianModel],
+    pipe,
+    bg_colors: torch.Tensor,
+    outer_shell: Optional[OuterShellCoRasterState] = None,
+):
+    """Batch-parallel multi-camera rasterization for static orbit views sharing ``timestep == 0``.
+
+    When ``gsplat`` is installed and all cameras share the same ``(W, H)`` and ``timestep == 0``,
+    evaluates Gaussian activations and outer-shell concatenation ONCE and rasterizes all ``B``
+    views in a single ``gsplat.rasterization`` kernel call. Gracefully falls back to sequential
+    ``render(...)`` stacking otherwise.
+    """
+    bsz = len(viewpoint_cameras)
+    if bsz == 0:
+        raise ValueError("render_batch requires at least one camera")
+
+    first_cam = viewpoint_cameras[0]
+    W = int(first_cam.image_width)
+    H = int(first_cam.image_height)
+    same_res = all(
+        int(c.image_width) == W and int(c.image_height) == H for c in viewpoint_cameras
+    )
+    all_orbit_ts0 = all(int(getattr(c, "timestep", -1)) == 0 for c in viewpoint_cameras)
+
+    if (
+        _gsplat_rasterization is not None
+        and same_res
+        and all_orbit_ts0
+        and not pipe.compute_cov3D_python
+        and not pipe.convert_SHs_python
+        and not pipe.debug
+    ):
+        inner_xyz = pc.get_xyz
+        n_inner = int(inner_xyz.shape[0])
+        inner_opacity = pc.get_opacity
+        use_outer = outer_shell is not None
+        if use_outer and outer_shell is not None:
+            o_xyz, o_opac, o_scales, o_rots, o_shs = outer_shell.get_posed_outer(pc, 0)
+            means3D = torch.cat([inner_xyz, o_xyz], dim=0)
+            opacity = torch.cat([inner_opacity, o_opac], dim=0)
+            scales = torch.cat([pc.get_scaling, o_scales], dim=0)
+            rotations = torch.cat([pc.get_rotation, o_rots], dim=0)
+            all_features = torch.cat([pc.get_features, o_shs], dim=0)
+        else:
+            means3D = inner_xyz
+            opacity = inner_opacity
+            scales = pc.get_scaling
+            rotations = pc.get_rotation
+            all_features = pc.get_features
+
+        w2c_list = []
+        k_list = []
+        for cam in viewpoint_cameras:
+            g_cache = getattr(cam, "_gsplat_cam_cache", None)
+            if g_cache is None:
+                tanfovx = math.tan(cam.FoVx * 0.5)
+                tanfovy = math.tan(cam.FoVy * 0.5)
+                w2c = cam.world_view_transform.transpose(0, 1).cuda().unsqueeze(0)
+                fx = 0.5 * W / tanfovx
+                fy = 0.5 * H / tanfovy
+                K = torch.tensor(
+                    [[[fx, 0.0, W * 0.5], [0.0, fy, H * 0.5], [0.0, 0.0, 1.0]]],
+                    device="cuda",
+                    dtype=torch.float32,
+                )
+                g_cache = (w2c, K)
+                cam._gsplat_cam_cache = g_cache
+            w2c_list.append(g_cache[0])
+            k_list.append(g_cache[1])
+
+        viewmats = torch.cat(w2c_list, dim=0)
+        Ks = torch.cat(k_list, dim=0)
+        colors, alphas, meta = _gsplat_rasterization(
+            means=means3D,
+            quats=rotations,
+            scales=scales,
+            opacities=opacity.squeeze(-1),
+            colors=all_features,
+            viewmats=viewmats,
+            Ks=Ks,
+            width=W,
+            height=H,
+            sh_degree=pc.active_sh_degree,
+            backgrounds=bg_colors,
+            packed=False,
+            absgrad=False,
+            eps2d=0.3,
+        )
+        rendered_images = colors.permute(0, 3, 1, 2)
+        rendered_alphas = alphas.permute(0, 3, 1, 2)
+        means2d = meta["means2d"]
+        if means2d.requires_grad:
+            means2d.retain_grad()
+        means2d._ndc_scale = (W * 0.5, H * 0.5)
+        radii_batch = meta["radii"][:, :n_inner]
+        radii_max = radii_batch.amax(dim=0).to(dtype=torch.float32)
+        return {
+            "render": rendered_images,
+            "alpha": rendered_alphas,
+            "viewspace_points": means2d,
+            "visibility_filter": radii_max > 0,
+            "visibility_filter_batch": radii_batch > 0,
+            "radii": radii_max,
+        }
+
+    # Fallback: sequential single-view render + stack
+    renders = []
+    alphas_list = []
+    vis_list = []
+    radii_list = []
+    last_vs = None
+    for idx, cam in enumerate(viewpoint_cameras):
+        pkg = render(cam, pc, pipe, bg_colors[idx], outer_shell=outer_shell)
+        renders.append(pkg["render"])
+        if pkg.get("alpha") is not None:
+            alphas_list.append(pkg["alpha"])
+        vis_list.append(pkg["visibility_filter"])
+        radii_list.append(pkg["radii"])
+        last_vs = pkg["viewspace_points"]
+    radii_stack = torch.stack(radii_list, dim=0)
+    vis_stack = torch.stack(vis_list, dim=0)
+    return {
+        "render": torch.stack(renders, dim=0),
+        "alpha": torch.stack(alphas_list, dim=0) if len(alphas_list) == bsz else None,
+        "viewspace_points": last_vs,
+        "visibility_filter": vis_stack.any(dim=0),
+        "visibility_filter_batch": vis_stack,
+        "radii": radii_stack.amax(dim=0).to(dtype=torch.float32),
+    }

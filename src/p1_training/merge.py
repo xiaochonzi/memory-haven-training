@@ -28,6 +28,16 @@ from PIL import Image
 from scipy.spatial.transform import Rotation
 
 from p1_training.assets import require_flame_assets
+from p1_training.color_init import (
+    DEFAULT_MAX_SCLERA_FRAMES,
+    DEFAULT_MAX_TEETH_FRAMES,
+    SCLERA_MAX_HEAD_YAW_RAD,
+    TEETH_MAX_HEAD_YAW_RAD,
+    TEETH_MIN_LIP_OPEN_MM,
+    DynamicColorInitFrame,
+    StarterColorInitSummary,
+    backproject_dynamic_starter_colors,
+)
 from p1_training.enums import (
     JPEG_SAVE_QUALITY,
     OUTER_SHELL_ARCHIVE_NAME,
@@ -45,6 +55,7 @@ from p1_training.orbit_polish import polish_orbit_cameras_and_exposures
 from p1_training.outer_shell import (
     PROCEDURAL_TEETH_START_VID,
     InnerFaceAnatomy,
+    OuterShellBundle,
     build_outer_shell_bundle,
     derive_inner_face_anatomy,
     estimate_p0_orbit_eyes_pose,
@@ -677,6 +688,8 @@ def merge_orbit_and_dynamic_takes(
     skin_vert_mask = _select_skin_vertex_mask(verts_orbit, anatomy, vert_w_in)
 
     # 2. Build unified P0 outer shell + topological P0 inner-face warm-start bundle
+    #    (saved after dynamic takes are prepared so multi-frame starter color back-projection runs)
+    outer_bundle: OuterShellBundle | None = None
     outer_splat_count = 0
     active_inner_face_count = int(FlameTopologyConst.NUM_FACES)
     outer_npz_path = out_dir / OUTER_SHELL_ARCHIVE_NAME
@@ -691,11 +704,10 @@ def merge_orbit_and_dynamic_takes(
             posed_v_neutral=verts_orbit.astype(np.float32),
             orbit_eyes_pose=orbit_eyes_pose,
         )
-        save_outer_shell_npz(outer_bundle, outer_npz_path)
         outer_splat_count = int(len(outer_bundle.outer_pos_up))
         active_inner_face_count = int(len(outer_bundle.active_face_indices))
         print(
-            f"[Merge] Built outer_shell.npz: {outer_splat_count} outer splats + "
+            f"[Merge] Built outer_shell bundle: {outer_splat_count} outer splats + "
             f"{len(outer_bundle.inner_local_xyz)} warm-start inner splats across "
             f"{active_inner_face_count} active FLAME triangles"
         )
@@ -1262,6 +1274,10 @@ def merge_orbit_and_dynamic_takes(
         float(np.percentile(all_expr_norms, 95.0)) if all_expr_norms else 2.5,
     )
 
+    color_init_candidates: list[
+        tuple[float, float, bool, bool, NDArray[np.float64], NDArray[np.float64], float, Path]
+    ] = []
+
     for take_seq_idx, (
         take,
         take_export_dir,
@@ -1465,6 +1481,19 @@ def merge_orbit_and_dynamic_takes(
                 shutil.copy2(dyn_mask_src, out_dir / "fg_masks" / dyn_mask_name)
                 new_frame["fg_mask_path"] = f"fg_masks/{dyn_mask_name}"
             merged_frames.append(new_frame)
+            if outer_bundle is not None:
+                color_init_candidates.append(
+                    (
+                        lip_open_f * 1000.0,
+                        head_yaw_rad,
+                        bool(is_off_gaze),
+                        not bad_scale_take,
+                        np.asarray(posed_verts, dtype=np.float64),
+                        c2w_orbit_gl,
+                        fovx_d,
+                        out_dir / "images" / out_img_name,
+                    )
+                )
             timestep_cursor += 1
 
         take_ranges.append(
@@ -1477,6 +1506,60 @@ def merge_orbit_and_dynamic_takes(
                 skin_rgb_gain=[round(float(g), 5) for g in gain_rgb.tolist()],
             )
         )
+
+    color_init_summary = StarterColorInitSummary()
+    if outer_bundle is not None:
+        teeth_cands = [
+            c
+            for c in color_init_candidates
+            if c[3] and abs(c[1]) <= TEETH_MAX_HEAD_YAW_RAD and c[0] >= TEETH_MIN_LIP_OPEN_MM
+        ]
+        teeth_cands.sort(key=lambda c: c[0], reverse=True)
+        sclera_cands = [
+            c
+            for c in color_init_candidates
+            if c[3] and (not c[2]) and abs(c[1]) <= SCLERA_MAX_HEAD_YAW_RAD
+        ]
+        sclera_cands.sort(key=lambda c: abs(c[1]))
+
+        chosen_paths: set[Path] = set()
+        selected_color_frames: list[DynamicColorInitFrame] = []
+        for cand in (
+            teeth_cands[:DEFAULT_MAX_TEETH_FRAMES] + sclera_cands[:DEFAULT_MAX_SCLERA_FRAMES]
+        ):
+            img_p = cand[7]
+            if img_p in chosen_paths or not img_p.is_file():
+                continue
+            chosen_paths.add(img_p)
+            rgb_arr_u8 = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
+            selected_color_frames.append(
+                DynamicColorInitFrame(
+                    verts_world=cand[4],
+                    c2w_orbit_gl=cand[5],
+                    fovx_rad=cand[6],
+                    rgb_u8=rgb_arr_u8,
+                    lip_open_mm=cand[0],
+                    head_yaw_rad=cand[1],
+                    is_off_gaze=cand[2],
+                    scale_ok=cand[3],
+                )
+            )
+
+        if selected_color_frames:
+            outer_bundle, color_init_summary = backproject_dynamic_starter_colors(
+                outer_bundle=outer_bundle,
+                faces=faces_np,
+                frames=selected_color_frames,
+            )
+            print(
+                "[Merge] Starter color back-projection: "
+                f"teeth/oral={color_init_summary.teeth_oral_colored}/"
+                f"{color_init_summary.teeth_oral_total} "
+                f"({color_init_summary.teeth_frames_used} frames), "
+                f"sclera={color_init_summary.sclera_colored}/{color_init_summary.sclera_total} "
+                f"({color_init_summary.sclera_frames_used} frames)"
+            )
+        save_outer_shell_npz(outer_bundle, outer_npz_path)
 
     (out_dir / "transforms_train.json").write_text(
         json.dumps({"world_frame": UPRIGHT_CANONICAL_WORLD_FRAME, "frames": merged_frames}),
@@ -1501,6 +1584,10 @@ def merge_orbit_and_dynamic_takes(
         orbit_refined_6dof_views=orbit_summary.refined_views,
         orbit_photometric_err_before=round(orbit_summary.mean_err_before, 6),
         orbit_photometric_err_after=round(orbit_summary.mean_err_after, 6),
+        backproj_teeth_colored=color_init_summary.teeth_oral_colored,
+        backproj_sclera_colored=color_init_summary.sclera_colored,
+        backproj_teeth_frames_used=color_init_summary.teeth_frames_used,
+        backproj_sclera_frames_used=color_init_summary.sclera_frames_used,
     )
     (out_dir / "merge_manifest.json").write_text(
         manifest.model_dump_json(indent=2) + "\n", encoding="utf-8"

@@ -113,6 +113,26 @@ class MergeManifest(BaseModel):
         ge=0.0,
         description="Mean orbit facial photometric error after 6-DoF refinement.",
     )
+    backproj_teeth_colored: int = Field(
+        default=0,
+        ge=0,
+        description="Teeth/oral starter Gaussians colored via multi-frame back-projection.",
+    )
+    backproj_sclera_colored: int = Field(
+        default=0,
+        ge=0,
+        description="Number of sclera starter Gaussians colored via multi-frame back-projection.",
+    )
+    backproj_teeth_frames_used: int = Field(
+        default=0,
+        ge=0,
+        description="Count of open-mouth frontal frames used for teeth/oral color back-projection.",
+    )
+    backproj_sclera_frames_used: int = Field(
+        default=0,
+        ge=0,
+        description="Count of frontal low-yaw frames used for sclera color back-projection.",
+    )
 
 
 class TrackingConfig(BaseModel):
@@ -198,6 +218,21 @@ class TrainingConfig(BaseModel):
         default=True,
         description="Render against white background matching white-composited training images.",
     )
+    orbit_batch_size: int = Field(
+        default=int(TrainingConst.ORBIT_BATCH_SIZE),
+        ge=1,
+        description="Number of same-resolution static orbit cameras rasterized per batch step.",
+    )
+    enable_reduced_blendshapes: bool = Field(
+        default=True,
+        description="Enable reduced Gaussian blendshapes (K expression bases + tiny MLP).",
+    )
+    num_blendshape_bases: int = Field(
+        default=int(TrainingConst.NUM_BLENDSHAPE_BASES),
+        ge=1,
+        le=32,
+        description="Number of reduced Gaussian blendshape bases K when enabled.",
+    )
 
 
 class FlameAssetStatus(BaseModel):
@@ -234,4 +269,13 @@ class WebExportSummary(BaseModel):
     used_finetuned_params: bool = Field(
         ...,
         description="True when drive tracks and shape come from finetuned post-training FLAME.",
+    )
+    gv_blendshapes_path: Path | None = Field(
+        default=None,
+        description="Optional path to exported gv_blendshapes.bin (GVB1) when blendshapes exist.",
+    )
+    blendshape_active_splats: int = Field(
+        default=0,
+        ge=0,
+        description="Count of active inner-face splats carrying reduced Gaussian blendshapes.",
     )

@@ -137,6 +137,24 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Image downscale factor (-r 1 = native 1080x1920 full-frame).",
     )
     parser.add_argument(
+        "--orbit-batch-size",
+        type=int,
+        default=int(TrainingConst.ORBIT_BATCH_SIZE),
+        help="Static orbit cameras rasterized per batch step via gsplat (default: 4).",
+    )
+    parser.add_argument(
+        "--reduced-blendshapes",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable local micro-region reduced Gaussian blendshapes (default: True).",
+    )
+    parser.add_argument(
+        "--num-blendshape-bases",
+        type=int,
+        default=int(TrainingConst.NUM_BLENDSHAPE_BASES),
+        help="Number of reduced Gaussian blendshape bases K (default: 6).",
+    )
+    parser.add_argument(
         "--asset-source",
         choices=[src.value for src in FlameAssetSource],
         default=FlameAssetSource.HUGGINGFACE.value,
@@ -300,6 +318,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         iterations=int(args.iterations),
         save_interval=int(args.save_interval),
         resolution_scale=int(args.resolution),
+        orbit_batch_size=int(args.orbit_batch_size),
+        enable_reduced_blendshapes=bool(args.reduced_blendshapes),
+        num_blendshape_bases=int(args.num_blendshape_bases),
     )
 
     work_dir = paths.work_dir

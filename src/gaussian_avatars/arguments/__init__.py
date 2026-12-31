@@ -107,6 +107,13 @@ class OptimizationParams(ParamGroup):
         self.lambda_laplacian = 0.
         self.lambda_dynamic_offset_std = 0  #1.
 
+        # RGBAvatar upgrades (v6.4 baseline + batched orbit gsplat + local reduced blendshapes)
+        self.orbit_batch_size = 4
+        self.enable_reduced_blendshapes = False
+        self.num_blendshape_bases = 6
+        self.bs_delta_lr = 5e-4
+        self.bs_mlp_lr = 1e-3
+
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

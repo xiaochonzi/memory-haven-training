@@ -103,7 +103,7 @@ def run_gaussian_avatars_training(
         "--opacity_reset_interval",
         str(opacity_reset),
         "--densify_grad_threshold",
-        "0.000105",
+        "0.00013",
         "--metric_scale",
         "--threshold_scale",
         "0.0026",
@@ -116,7 +116,13 @@ def run_gaussian_avatars_training(
         str(cfg.resolution_scale),
         "--sh_degree",
         str(cfg.sh_degree),
+        "--orbit_batch_size",
+        str(cfg.orbit_batch_size),
+        "--num_blendshape_bases",
+        str(cfg.num_blendshape_bases),
     ]
+    if cfg.enable_reduced_blendshapes:
+        cmd.append("--enable_reduced_blendshapes")
     if cfg.white_background:
         cmd.append("--white_background")
 

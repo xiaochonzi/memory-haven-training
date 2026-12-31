@@ -47,6 +47,7 @@ class WebBinaryMagic(StrEnum):
     GV_AVATAR = "GVA1"
     GV_AVATAR_SH3 = "GVA2"
     GV_AVATAR_COMPACT = "GVA3"
+    GV_BLENDSHAPES = "GVB1"
     DRIVE_TRACK = "DRV1"
 
 
@@ -66,6 +67,16 @@ class Gva3Const(IntEnum):
     OPACITY_U8_MAX = 255
     MAX_U16_FACE_INDEX = 65535
     FLAG_LOG_SCALE = 1
+
+
+class Gvb1Const(IntEnum):
+    """Byte layout constants of the compact ``GVB1`` reduced Gaussian blendshapes format."""
+
+    HEADER_BYTES = 32
+    COND_DIM = 103
+    HIDDEN_DIM = 32
+    DEFAULT_NUM_BASES = 6
+    INT8_MAX = 127
 
 
 class FlameTopologyConst(IntEnum):
@@ -126,6 +137,8 @@ class TrainingConst(IntEnum):
     SAVE_INTERVAL = 8_000
     RESOLUTION_SCALE = 1
     SH_DEGREE = 3
+    ORBIT_BATCH_SIZE = 4
+    NUM_BLENDSHAPE_BASES = 6
 
 
 RVM_DOWNSAMPLE_RATIO: float = 0.5

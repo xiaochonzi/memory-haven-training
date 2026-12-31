@@ -29,6 +29,7 @@ from gaussian_renderer import (
     SequenceLightingAdapter,
     network_gui,
     render,
+    render_batch,
 )
 from lpipsPyTorch import LPIPS, lpips
 from mesh_renderer import NVDiffRenderer
@@ -52,7 +53,7 @@ ORBIT_IRIS_SOFT_FLOOR = 0.04
 # Run v5/v6 pure-3DGS: strict 0.0 RGB supervision from low-res dynamic video onto static skin!
 # Dynamic frames supervise ONLY dynamic eye/mouth/oral/teeth ROIs + grown silhouette alpha.
 DYNAMIC_SKIN_BASE_WEIGHT = 0.0
-MAX_INNER_SPLATS = 300_000
+MAX_INNER_SPLATS = 200_000
 # Run v6.1 GNM-parity: dedicated strong seam anchor vs light core anchor + balanced SH2/SH3
 LAMBDA_ANCHOR_DC = 0.12
 LAMBDA_ANCHOR_REST = 0.05
@@ -66,17 +67,21 @@ LAMBDA_ORAL_SH_HIGH = 1.60
 LAMBDA_ORAL_SH_LOW = 0.55
 LAMBDA_LIP_EYELID_SH_HIGH = 0.45
 LAMBDA_EYEBALL_SH_HIGH = 0.08
-LAMBDA_SURFEL_FLAT = 0.25
-LAMBDA_SURFEL_NORMAL = 0.05
-LAMBDA_OPACITY_BIN = 0.018
+LAMBDA_SURFEL_FLAT = 0.22
+LAMBDA_SURFEL_NORMAL = 0.03
+LAMBDA_OPACITY_BIN = 0.0
 OPACITY_BIN_START_ITER = 6_000
-SURFEL_SKIN_MAX_THICKNESS_M = 0.00024
-SURFEL_SKIN_OFFSET_TOL_M = 0.00065
-LAMBDA_ORBIT_EDGE = 0.24
-LAMBDA_ORBIT_LPIPS = 0.12
+SURFEL_SKIN_MAX_THICKNESS_M = 0.00032
+SURFEL_SKIN_OFFSET_TOL_M = 0.00075
+LAMBDA_ORBIT_EDGE = 0.22
+LAMBDA_ORBIT_LPIPS = 0.08
 ORBIT_LPIPS_START_ITER = 3_000
 ORBIT_LPIPS_EVERY_N = 2
 ORBIT_LPIPS_CROP_PX = 256
+BS_WARMUP_ITER = 2_000
+LAMBDA_BS_DXYZ = 0.015
+LAMBDA_BS_DDC = 0.025
+LAMBDA_BS_MLP = 1e-4
 METRIC_CLAMP_INTERVAL = 10
 LOG_SYNC_INTERVAL = 50
 LAMBDA_DYN_MOUTH_EDGE = 0.06
@@ -463,6 +468,8 @@ def training(
             dataset.sh_degree,
             dataset.disable_flame_static_offset,
             dataset.not_finetune_flame_params,
+            enable_reduced_blendshapes=bool(getattr(opt, "enable_reduced_blendshapes", False)),
+            num_blendshape_bases=int(getattr(opt, "num_blendshape_bases", 6)),
         )
         mesh_renderer = NVDiffRenderer()
     else:
@@ -548,6 +555,21 @@ def training(
         )
         orbit_vram_cached = _preload_orbit_cameras_to_gpu(orbit_cams)
         dyn_weight_cache = _preload_dynamic_weight_maps_to_gpu(dynamic_cams)
+        orbit_res_buckets: dict[tuple[int, int], tuple[list, list[float]]] = {}
+        for _oc, _ow in zip(orbit_cams, orbit_weights):
+            _rk = (int(_oc.image_width), int(_oc.image_height))
+            if _rk not in orbit_res_buckets:
+                orbit_res_buckets[_rk] = ([], [])
+            orbit_res_buckets[_rk][0].append(_oc)
+            orbit_res_buckets[_rk][1].append(_ow)
+        orbit_bucket_keys = list(orbit_res_buckets.keys())
+        orbit_bucket_probs = [sum(orbit_res_buckets[k][1]) for k in orbit_bucket_keys]
+        orbit_batch_size = max(1, int(getattr(opt, "orbit_batch_size", 1)))
+        if orbit_batch_size > 1 and orbit_vram_cached:
+            print(
+                f"[BatchOrbit] Enabled batch-parallel orbit rasterization "
+                f"(batch_size={orbit_batch_size}, buckets={len(orbit_bucket_keys)})"
+            )
         if orbit_vram_cached:
             loader_orbit = None
             iter_orbit = None
@@ -588,6 +610,10 @@ def training(
         iter_orbit = None
         iter_dynamic = None
         dyn_weight_cache = {}
+        orbit_res_buckets = {}
+        orbit_bucket_keys = []
+        orbit_bucket_probs = []
+        orbit_batch_size = 1
 
     # Instantiate frozen VGG-LPIPS ONCE for sharp eye-level orbit pore/brow perceptual loss
     lpips_criterion = None
@@ -660,13 +686,34 @@ def training(
         iter_start.record()
 
         gaussians.update_learning_rate(iteration)
+        if hasattr(gaussians, "set_blendshapes_frozen") and getattr(
+            gaussians, "enable_reduced_blendshapes", False
+        ):
+            gaussians.set_blendshapes_frozen(iteration <= BS_WARMUP_ITER)
 
         if iteration % 1000 == 0 and not getattr(gaussians, "is_warm_started", False):
             gaussians.oneupSHdegree()
 
+        is_batched_orbit = False
+        batch_cams = []
         if use_balanced_sampling:
             if random.random() < ORBIT_SAMPLE_PROBABILITY:
-                if orbit_vram_cached:
+                if (
+                    orbit_vram_cached
+                    and orbit_batch_size > 1
+                    and len(orbit_bucket_keys) > 0
+                ):
+                    b_key = random.choices(orbit_bucket_keys, weights=orbit_bucket_probs, k=1)[0]
+                    b_cams_pool, b_weights_pool = orbit_res_buckets[b_key]
+                    if len(b_cams_pool) >= orbit_batch_size:
+                        batch_cams = random.choices(
+                            b_cams_pool, weights=b_weights_pool, k=orbit_batch_size
+                        )
+                        viewpoint_cam = batch_cams[0]
+                        is_batched_orbit = True
+                    else:
+                        viewpoint_cam = random.choices(orbit_cams, weights=orbit_weights, k=1)[0]
+                elif orbit_vram_cached:
                     viewpoint_cam = random.choices(orbit_cams, weights=orbit_weights, k=1)[0]
                 else:
                     try:
@@ -692,189 +739,348 @@ def training(
 
         if (iteration - 1) == debug_from:
             pipe.debug = True
-        cached_rgb_u8 = getattr(viewpoint_cam, "_cached_rgb_u8", None)
-        cached_mask_u8 = getattr(viewpoint_cam, "_cached_mask_u8", None)
-        has_fg_mask = (
-            cached_mask_u8 is not None
-            or getattr(viewpoint_cam, "gt_alpha_mask", None) is not None
-        )
-        bg_iter = (
-            torch.rand(3, dtype=torch.float32, device="cuda") if has_fg_mask else background
-        )
-        render_pkg = render(
-            viewpoint_cam,
-            gaussians,
-            pipe,
-            bg_iter,
-            outer_shell=outer_shell,
-            lighting_adapter=lighting_adapter,
-        )
-        image = render_pkg["render"]
-        viewspace_point_tensor = render_pkg["viewspace_points"]
-        visibility_filter = render_pkg["visibility_filter"]
-        radii = render_pkg["radii"]
-
-        if cached_rgb_u8 is not None:
-            gt_image = cached_rgb_u8.float().div_(255.0)
-        else:
-            gt_image = viewpoint_cam.original_image.cuda(non_blocking=True)
-        img_h, img_w = int(image.shape[1]), int(image.shape[2])
-        cached_w_u8 = getattr(viewpoint_cam, "_cached_weight_u8", None)
-        dyn_cached_pair = dyn_weight_cache.get(int(getattr(viewpoint_cam, "timestep", -1)))
-        cached_wq_u8 = dyn_cached_pair[0] if dyn_cached_pair is not None else None
-        if cached_w_u8 is not None and cached_w_u8.shape[1] == img_h and cached_w_u8.shape[2] == img_w:
-            weight_map = cached_w_u8.float().div_(255.0)
-        elif cached_wq_u8 is not None:
-            weight_map = F.interpolate(
-                cached_wq_u8.unsqueeze(0).float().div_(255.0),
-                size=(img_h, img_w),
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(0)
-        else:
-            weight_map = _build_spatial_weight_map(viewpoint_cam, img_h, img_w)
 
         losses = {}
-        if has_fg_mask:
-            if cached_mask_u8 is not None:
-                alpha_m = cached_mask_u8.float().div_(255.0)
-            else:
-                alpha_m = viewpoint_cam.gt_alpha_mask.cuda(non_blocking=True)
-            fg_premult = (gt_image - (1.0 - alpha_m)).clamp(0.0, 1.0)
-            gt_image = fg_premult + bg_iter[:, None, None] * (1.0 - alpha_m)
-            if render_pkg.get("alpha") is not None:
-                cached_aw_u8 = getattr(viewpoint_cam, "_cached_alpha_w_u8", None)
-                cached_awq_u8 = dyn_cached_pair[1] if dyn_cached_pair is not None else None
-                if (
-                    cached_aw_u8 is not None
-                    and cached_aw_u8.shape[1] == img_h
-                    and cached_aw_u8.shape[2] == img_w
-                ):
-                    alpha_weight = cached_aw_u8.float().div_(255.0)
-                elif cached_awq_u8 is not None:
-                    alpha_weight = F.interpolate(
-                        cached_awq_u8.unsqueeze(0).float().div_(255.0),
-                        size=(img_h, img_w),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).squeeze(0)
-                else:
-                    alpha_weight = _build_alpha_weight_map(viewpoint_cam, img_h, img_w)
-                alpha_w_sum = alpha_weight.sum().clamp_min(64.0)
-                losses["alpha"] = (
-                    ((render_pkg["alpha"] - alpha_m).abs() * alpha_weight).sum()
-                    / alpha_w_sum
-                    * LAMBDA_ALPHA
-                )
-
-        pred_masked = image * weight_map + gt_image.detach() * (1.0 - weight_map)
-        abs_err_raw = (image - gt_image).abs()
-        abs_err_masked = abs_err_raw * weight_map
-        w_rgb_sum = (weight_map.sum() * 3.0).clamp_min(192.0)
-        losses["l1"] = abs_err_masked.sum() / w_rgb_sum * (1.0 - opt.lambda_dssim)
-        full_ssim_map = ssim_map(pred_masked, gt_image)
-        losses["ssim"] = (1.0 - full_ssim_map.mean()) * opt.lambda_dssim
-
-        roi_meta = getattr(viewpoint_cam, "roi_meta", None)
-        if isinstance(roi_meta, dict):
-            sx = float(img_w) / max(1.0, float(getattr(viewpoint_cam, "orig_width", img_w)))
-            sy = float(img_h) / max(1.0, float(getattr(viewpoint_cam, "orig_height", img_h)))
-            is_eye_orbit = bool(roi_meta.get("is_orbit", False)) and bool(
-                roi_meta.get("is_eye_level", True)
+        vis_filter_for_stats = None
+        if is_batched_orbit:
+            bsz = len(batch_cams)
+            all_have_masks = all(getattr(c, "_cached_mask_u8", None) is not None for c in batch_cams)
+            bg_batch = (
+                torch.rand((bsz, 3), dtype=torch.float32, device="cuda")
+                if all_have_masks
+                else background.unsqueeze(0).expand(bsz, 3).contiguous()
             )
-            orbit_sharp = float(roi_meta.get("orbit_sharpness_score", 1.0) or 1.0)
-            orbit_az_abs = abs(float(roi_meta.get("orbit_azimuth_deg", 0.0) or 0.0))
-            roi_accum = None
-            edge_accum = None
-            roi_weight_total = 0.0
-            for key, w_roi in (("face_box", 1.5), ("mouth_box", 2.2), ("eyes_box", 2.2)):
-                raw_box = roi_meta.get(key)
-                if isinstance(raw_box, list) and len(raw_box) == 4:
-                    scaled_box = _scale_box(raw_box, sx, sy, img_w, img_h)
-                    if scaled_box is not None:
-                        term = (
-                            _patch_l1_ssim_loss(
-                                pred_masked,
-                                gt_image,
-                                scaled_box,
-                                opt.lambda_dssim,
-                                abs_err_map=abs_err_masked,
-                                full_ssim_map=full_ssim_map,
+            render_pkg = render_batch(
+                batch_cams,
+                gaussians,
+                pipe,
+                bg_batch,
+                outer_shell=outer_shell,
+            )
+            images_b = render_pkg["render"]
+            alphas_b = render_pkg.get("alpha")
+            viewspace_point_tensor = render_pkg["viewspace_points"]
+            visibility_filter = render_pkg["visibility_filter"]
+            vis_filter_for_stats = render_pkg.get("visibility_filter_batch", visibility_filter)
+            radii = render_pkg["radii"]
+
+            gt_b = torch.stack([c._cached_rgb_u8 for c in batch_cams], dim=0).float().div_(255.0)
+            w_b = torch.stack([c._cached_weight_u8 for c in batch_cams], dim=0).float().div_(255.0)
+            img_h, img_w = int(images_b.shape[2]), int(images_b.shape[3])
+
+            if all_have_masks:
+                alpha_m_b = (
+                    torch.stack([c._cached_mask_u8 for c in batch_cams], dim=0).float().div_(255.0)
+                )
+                fg_premult_b = (gt_b - (1.0 - alpha_m_b)).clamp(0.0, 1.0)
+                gt_b = fg_premult_b + bg_batch[:, :, None, None] * (1.0 - alpha_m_b)
+                if alphas_b is not None:
+                    aw_b = (
+                        torch.stack([c._cached_alpha_w_u8 for c in batch_cams], dim=0)
+                        .float()
+                        .div_(255.0)
+                    )
+                    alpha_w_sum = aw_b.sum().clamp_min(64.0)
+                    losses["alpha"] = (
+                        ((alphas_b - alpha_m_b).abs() * aw_b).sum() / alpha_w_sum * LAMBDA_ALPHA
+                    )
+
+            pred_masked_b = images_b * w_b + gt_b.detach() * (1.0 - w_b)
+            abs_err_masked_b = (images_b - gt_b).abs() * w_b
+            w_rgb_sum = (w_b.sum() * 3.0).clamp_min(192.0)
+            losses["l1"] = abs_err_masked_b.sum() / w_rgb_sum * (1.0 - opt.lambda_dssim)
+            full_ssim_b = ssim_map(pred_masked_b, gt_b)
+            losses["ssim"] = (1.0 - full_ssim_b.mean()) * opt.lambda_dssim
+
+            roi_terms = []
+            edge_terms = []
+            lpips_terms = []
+            for bi, cam_i in enumerate(batch_cams):
+                roi_meta_i = getattr(cam_i, "roi_meta", None)
+                if not isinstance(roi_meta_i, dict):
+                    continue
+                sx = float(img_w) / max(1.0, float(getattr(cam_i, "orig_width", img_w)))
+                sy = float(img_h) / max(1.0, float(getattr(cam_i, "orig_height", img_h)))
+                is_eye_orbit = bool(roi_meta_i.get("is_orbit", False)) and bool(
+                    roi_meta_i.get("is_eye_level", True)
+                )
+                orbit_sharp = float(roi_meta_i.get("orbit_sharpness_score", 1.0) or 1.0)
+                orbit_az_abs = abs(float(roi_meta_i.get("orbit_azimuth_deg", 0.0) or 0.0))
+                roi_acc_i = None
+                edge_acc_i = None
+                roi_w_tot_i = 0.0
+                for key, w_roi in (("face_box", 1.5), ("mouth_box", 2.2), ("eyes_box", 2.2)):
+                    raw_box = roi_meta_i.get(key)
+                    if isinstance(raw_box, list) and len(raw_box) == 4:
+                        scaled_box = _scale_box(raw_box, sx, sy, img_w, img_h)
+                        if scaled_box is not None:
+                            term = (
+                                _patch_l1_ssim_loss(
+                                    pred_masked_b[bi],
+                                    gt_b[bi],
+                                    scaled_box,
+                                    opt.lambda_dssim,
+                                    abs_err_map=abs_err_masked_b[bi],
+                                    full_ssim_map=full_ssim_b[bi],
+                                )
+                                * w_roi
                             )
-                            * w_roi
-                        )
-                        roi_accum = term if roi_accum is None else (roi_accum + term)
-                        if is_eye_orbit and orbit_sharp >= 0.30:
-                            e_term = (
-                                _patch_sobel_grad_loss(
+                            roi_acc_i = term if roi_acc_i is None else (roi_acc_i + term)
+                            if is_eye_orbit and orbit_sharp >= 0.30:
+                                e_term = (
+                                    _patch_sobel_grad_loss(
+                                        pred_masked_b[bi],
+                                        gt_b[bi],
+                                        scaled_box,
+                                        weight_map=w_b[bi],
+                                        multiscale=True,
+                                    )
+                                    * w_roi
+                                    * orbit_sharp
+                                )
+                                edge_acc_i = e_term if edge_acc_i is None else (edge_acc_i + e_term)
+                                if (
+                                    key == "face_box"
+                                    and lpips_criterion is not None
+                                    and iteration >= ORBIT_LPIPS_START_ITER
+                                    and (iteration % ORBIT_LPIPS_EVERY_N == 0)
+                                    and orbit_az_abs <= 80.0
+                                    and orbit_sharp >= 0.35
+                                    and len(lpips_terms) < 2
+                                ):
+                                    bx0, by0, bx1, by1 = scaled_box
+                                    cw = min(ORBIT_LPIPS_CROP_PX, bx1 - bx0)
+                                    ch = min(ORBIT_LPIPS_CROP_PX, by1 - by0)
+                                    if cw >= 64 and ch >= 64:
+                                        rx0 = bx0 + (
+                                            random.randint(0, max(0, (bx1 - bx0) - cw))
+                                            if (bx1 - bx0) > cw
+                                            else 0
+                                        )
+                                        ry0 = by0 + (
+                                            random.randint(0, max(0, (by1 - by0) - ch))
+                                            if (by1 - by0) > ch
+                                            else 0
+                                        )
+                                        w_crop = (
+                                            w_b[bi, :, ry0 : ry0 + ch, rx0 : rx0 + cw] > 0.85
+                                        ).to(pred_masked_b.dtype)
+                                        p_crop = (
+                                            pred_masked_b[bi, :, ry0 : ry0 + ch, rx0 : rx0 + cw]
+                                            * w_crop
+                                            + gt_b[bi, :, ry0 : ry0 + ch, rx0 : rx0 + cw].detach()
+                                            * (1.0 - w_crop)
+                                        ).unsqueeze(0)
+                                        g_crop = gt_b[
+                                            bi, :, ry0 : ry0 + ch, rx0 : rx0 + cw
+                                        ].unsqueeze(0)
+                                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                            lpips_val = lpips_criterion(p_crop, g_crop).mean()
+                                        lpips_terms.append(
+                                            lpips_val.float() * LAMBDA_ORBIT_LPIPS * orbit_sharp
+                                        )
+                            roi_w_tot_i += w_roi
+                if roi_acc_i is not None and roi_w_tot_i > 0.0:
+                    roi_terms.append(roi_acc_i / max(1.0, roi_w_tot_i * 0.5))
+                if edge_acc_i is not None and roi_w_tot_i > 0.0:
+                    edge_terms.append(
+                        (edge_acc_i / max(1.0, roi_w_tot_i)) * LAMBDA_ORBIT_EDGE
+                    )
+            if roi_terms:
+                losses["roi"] = torch.stack(roi_terms).mean()
+            if edge_terms:
+                losses["edge"] = torch.stack(edge_terms).mean()
+            if lpips_terms:
+                losses["lpips"] = torch.stack(lpips_terms).mean()
+            roi_meta = None
+        else:
+            cached_rgb_u8 = getattr(viewpoint_cam, "_cached_rgb_u8", None)
+            cached_mask_u8 = getattr(viewpoint_cam, "_cached_mask_u8", None)
+            has_fg_mask = (
+                cached_mask_u8 is not None
+                or getattr(viewpoint_cam, "gt_alpha_mask", None) is not None
+            )
+            bg_iter = (
+                torch.rand(3, dtype=torch.float32, device="cuda") if has_fg_mask else background
+            )
+            render_pkg = render(
+                viewpoint_cam,
+                gaussians,
+                pipe,
+                bg_iter,
+                outer_shell=outer_shell,
+                lighting_adapter=lighting_adapter,
+            )
+            image = render_pkg["render"]
+            viewspace_point_tensor = render_pkg["viewspace_points"]
+            visibility_filter = render_pkg["visibility_filter"]
+            vis_filter_for_stats = visibility_filter
+            radii = render_pkg["radii"]
+
+            if cached_rgb_u8 is not None:
+                gt_image = cached_rgb_u8.float().div_(255.0)
+            else:
+                gt_image = viewpoint_cam.original_image.cuda(non_blocking=True)
+            img_h, img_w = int(image.shape[1]), int(image.shape[2])
+            cached_w_u8 = getattr(viewpoint_cam, "_cached_weight_u8", None)
+            dyn_cached_pair = dyn_weight_cache.get(int(getattr(viewpoint_cam, "timestep", -1)))
+            cached_wq_u8 = dyn_cached_pair[0] if dyn_cached_pair is not None else None
+            if (
+                cached_w_u8 is not None
+                and cached_w_u8.shape[1] == img_h
+                and cached_w_u8.shape[2] == img_w
+            ):
+                weight_map = cached_w_u8.float().div_(255.0)
+            elif cached_wq_u8 is not None:
+                weight_map = F.interpolate(
+                    cached_wq_u8.unsqueeze(0).float().div_(255.0),
+                    size=(img_h, img_w),
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(0)
+            else:
+                weight_map = _build_spatial_weight_map(viewpoint_cam, img_h, img_w)
+
+            if has_fg_mask:
+                if cached_mask_u8 is not None:
+                    alpha_m = cached_mask_u8.float().div_(255.0)
+                else:
+                    alpha_m = viewpoint_cam.gt_alpha_mask.cuda(non_blocking=True)
+                fg_premult = (gt_image - (1.0 - alpha_m)).clamp(0.0, 1.0)
+                gt_image = fg_premult + bg_iter[:, None, None] * (1.0 - alpha_m)
+                if render_pkg.get("alpha") is not None:
+                    cached_aw_u8 = getattr(viewpoint_cam, "_cached_alpha_w_u8", None)
+                    cached_awq_u8 = dyn_cached_pair[1] if dyn_cached_pair is not None else None
+                    if (
+                        cached_aw_u8 is not None
+                        and cached_aw_u8.shape[1] == img_h
+                        and cached_aw_u8.shape[2] == img_w
+                    ):
+                        alpha_weight = cached_aw_u8.float().div_(255.0)
+                    elif cached_awq_u8 is not None:
+                        alpha_weight = F.interpolate(
+                            cached_awq_u8.unsqueeze(0).float().div_(255.0),
+                            size=(img_h, img_w),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).squeeze(0)
+                    else:
+                        alpha_weight = _build_alpha_weight_map(viewpoint_cam, img_h, img_w)
+                    alpha_w_sum = alpha_weight.sum().clamp_min(64.0)
+                    losses["alpha"] = (
+                        ((render_pkg["alpha"] - alpha_m).abs() * alpha_weight).sum()
+                        / alpha_w_sum
+                        * LAMBDA_ALPHA
+                    )
+
+            pred_masked = image * weight_map + gt_image.detach() * (1.0 - weight_map)
+            abs_err_raw = (image - gt_image).abs()
+            abs_err_masked = abs_err_raw * weight_map
+            w_rgb_sum = (weight_map.sum() * 3.0).clamp_min(192.0)
+            losses["l1"] = abs_err_masked.sum() / w_rgb_sum * (1.0 - opt.lambda_dssim)
+            full_ssim_map = ssim_map(pred_masked, gt_image)
+            losses["ssim"] = (1.0 - full_ssim_map.mean()) * opt.lambda_dssim
+
+            roi_meta = getattr(viewpoint_cam, "roi_meta", None)
+            if isinstance(roi_meta, dict):
+                sx = float(img_w) / max(1.0, float(getattr(viewpoint_cam, "orig_width", img_w)))
+                sy = float(img_h) / max(1.0, float(getattr(viewpoint_cam, "orig_height", img_h)))
+                is_eye_orbit = bool(roi_meta.get("is_orbit", False)) and bool(
+                    roi_meta.get("is_eye_level", True)
+                )
+                orbit_sharp = float(roi_meta.get("orbit_sharpness_score", 1.0) or 1.0)
+                orbit_az_abs = abs(float(roi_meta.get("orbit_azimuth_deg", 0.0) or 0.0))
+                roi_accum = None
+                edge_accum = None
+                roi_weight_total = 0.0
+                for key, w_roi in (("face_box", 1.5), ("mouth_box", 2.2), ("eyes_box", 2.2)):
+                    raw_box = roi_meta.get(key)
+                    if isinstance(raw_box, list) and len(raw_box) == 4:
+                        scaled_box = _scale_box(raw_box, sx, sy, img_w, img_h)
+                        if scaled_box is not None:
+                            term = (
+                                _patch_l1_ssim_loss(
                                     pred_masked,
                                     gt_image,
                                     scaled_box,
-                                    weight_map=weight_map,
-                                    multiscale=True,
+                                    opt.lambda_dssim,
+                                    abs_err_map=abs_err_masked,
+                                    full_ssim_map=full_ssim_map,
                                 )
                                 * w_roi
-                                * orbit_sharp
                             )
-                            edge_accum = e_term if edge_accum is None else (edge_accum + e_term)
-                            # Native-res random 256x256 VGG-LPIPS crop on sharp frontal eye-level
-                            # views (eyelids/irises strictly masked to GT where weight_map <= 0.85)
-                            if (
-                                key == "face_box"
-                                and lpips_criterion is not None
-                                and iteration >= ORBIT_LPIPS_START_ITER
-                                and (iteration % ORBIT_LPIPS_EVERY_N == 0)
-                                and orbit_az_abs <= 80.0
-                                and orbit_sharp >= 0.35
+                            roi_accum = term if roi_accum is None else (roi_accum + term)
+                            if is_eye_orbit and orbit_sharp >= 0.30:
+                                e_term = (
+                                    _patch_sobel_grad_loss(
+                                        pred_masked,
+                                        gt_image,
+                                        scaled_box,
+                                        weight_map=weight_map,
+                                        multiscale=True,
+                                    )
+                                    * w_roi
+                                    * orbit_sharp
+                                )
+                                edge_accum = e_term if edge_accum is None else (edge_accum + e_term)
+                                # Native-res random 256x256 VGG-LPIPS crop on sharp frontal eye-level
+                                # views (eyelids/irises strictly masked to GT where weight_map <= 0.85)
+                                if (
+                                    key == "face_box"
+                                    and lpips_criterion is not None
+                                    and iteration >= ORBIT_LPIPS_START_ITER
+                                    and (iteration % ORBIT_LPIPS_EVERY_N == 0)
+                                    and orbit_az_abs <= 80.0
+                                    and orbit_sharp >= 0.35
+                                ):
+                                    bx0, by0, bx1, by1 = scaled_box
+                                    cw = min(ORBIT_LPIPS_CROP_PX, bx1 - bx0)
+                                    ch = min(ORBIT_LPIPS_CROP_PX, by1 - by0)
+                                    if cw >= 64 and ch >= 64:
+                                        rx0 = bx0 + (
+                                            random.randint(0, max(0, (bx1 - bx0) - cw))
+                                            if (bx1 - bx0) > cw
+                                            else 0
+                                        )
+                                        ry0 = by0 + (
+                                            random.randint(0, max(0, (by1 - by0) - ch))
+                                            if (by1 - by0) > ch
+                                            else 0
+                                        )
+                                        w_crop = (
+                                            weight_map[:, ry0 : ry0 + ch, rx0 : rx0 + cw] > 0.85
+                                        ).to(pred_masked.dtype)
+                                        p_crop = (
+                                            pred_masked[:, ry0 : ry0 + ch, rx0 : rx0 + cw] * w_crop
+                                            + gt_image[:, ry0 : ry0 + ch, rx0 : rx0 + cw].detach()
+                                            * (1.0 - w_crop)
+                                        ).unsqueeze(0)
+                                        g_crop = gt_image[
+                                            :, ry0 : ry0 + ch, rx0 : rx0 + cw
+                                        ].unsqueeze(0)
+                                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                            lpips_val = lpips_criterion(p_crop, g_crop).mean()
+                                        losses["lpips"] = (
+                                            lpips_val.float() * LAMBDA_ORBIT_LPIPS * orbit_sharp
+                                        )
+                            elif (
+                                key == "mouth_box"
+                                and float(roi_meta.get("lip_open_mm", 0.0) or 0.0) > 3.0
                             ):
-                                bx0, by0, bx1, by1 = scaled_box
-                                cw = min(ORBIT_LPIPS_CROP_PX, bx1 - bx0)
-                                ch = min(ORBIT_LPIPS_CROP_PX, by1 - by0)
-                                if cw >= 64 and ch >= 64:
-                                    rx0 = bx0 + (
-                                        random.randint(0, max(0, (bx1 - bx0) - cw))
-                                        if (bx1 - bx0) > cw
-                                        else 0
-                                    )
-                                    ry0 = by0 + (
-                                        random.randint(0, max(0, (by1 - by0) - ch))
-                                        if (by1 - by0) > ch
-                                        else 0
-                                    )
-                                    w_crop = (
-                                        weight_map[:, ry0 : ry0 + ch, rx0 : rx0 + cw] > 0.85
-                                    ).to(pred_masked.dtype)
-                                    p_crop = (
-                                        pred_masked[:, ry0 : ry0 + ch, rx0 : rx0 + cw] * w_crop
-                                        + gt_image[:, ry0 : ry0 + ch, rx0 : rx0 + cw].detach()
-                                        * (1.0 - w_crop)
-                                    ).unsqueeze(0)
-                                    g_crop = gt_image[
-                                        :, ry0 : ry0 + ch, rx0 : rx0 + cw
-                                    ].unsqueeze(0)
-                                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                                        lpips_val = lpips_criterion(p_crop, g_crop).mean()
-                                    losses["lpips"] = (
-                                        lpips_val.float() * LAMBDA_ORBIT_LPIPS * orbit_sharp
-                                    )
-                        elif (
-                            key == "mouth_box"
-                            and float(roi_meta.get("lip_open_mm", 0.0) or 0.0) > 3.0
-                        ):
-                            m_edge = _patch_sobel_grad_loss(
-                                pred_masked, gt_image, scaled_box, weight_map=weight_map
-                            )
-                            losses["mouth_edge"] = m_edge * LAMBDA_DYN_MOUTH_EDGE
-                        elif key == "eyes_box" and LAMBDA_DYN_EYE_EDGE > 0.0:
-                            e_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
-                            losses["eye_edge"] = e_edge * LAMBDA_DYN_EYE_EDGE
-                        roi_weight_total += w_roi
-            if roi_accum is not None and roi_weight_total > 0.0:
-                losses["roi"] = roi_accum / max(1.0, roi_weight_total * 0.5)
-            if edge_accum is not None and roi_weight_total > 0.0:
-                losses["edge"] = (
-                    edge_accum / max(1.0, roi_weight_total)
-                ) * LAMBDA_ORBIT_EDGE
+                                m_edge = _patch_sobel_grad_loss(
+                                    pred_masked, gt_image, scaled_box, weight_map=weight_map
+                                )
+                                losses["mouth_edge"] = m_edge * LAMBDA_DYN_MOUTH_EDGE
+                            elif key == "eyes_box" and LAMBDA_DYN_EYE_EDGE > 0.0:
+                                e_edge = _patch_sobel_grad_loss(pred_masked, gt_image, scaled_box)
+                                losses["eye_edge"] = e_edge * LAMBDA_DYN_EYE_EDGE
+                            roi_weight_total += w_roi
+                if roi_accum is not None and roi_weight_total > 0.0:
+                    losses["roi"] = roi_accum / max(1.0, roi_weight_total * 0.5)
+                if edge_accum is not None and roi_weight_total > 0.0:
+                    losses["edge"] = (
+                        edge_accum / max(1.0, roi_weight_total)
+                    ) * LAMBDA_ORBIT_EDGE
 
         if gaussians.binding is not None:
             # Run v6.2 branchless visibility masking (zero boolean-indexing CPU-GPU syncs!)
@@ -917,6 +1123,16 @@ def training(
             t_seq_i = int(roi_meta.get("take_index", 0) or 0)
             if t_seq_i >= 1:
                 losses["light_reg"] = lighting_adapter.regularization_loss(t_seq_i)
+
+        if (
+            int(getattr(viewpoint_cam, "timestep", 0)) > 0
+            and hasattr(gaussians, "compute_blendshape_reg_loss")
+        ):
+            bs_reg = gaussians.compute_blendshape_reg_loss(
+                LAMBDA_BS_DXYZ, LAMBDA_BS_DDC, LAMBDA_BS_MLP
+            )
+            if bs_reg is not None:
+                losses["bs_reg"] = bs_reg
 
         aux = getattr(gaussians, "point_aux", None)
         if aux and "anchor_w" in aux and aux["anchor_w"].shape[0] == gaussians._xyz.shape[0]:
@@ -1114,7 +1330,10 @@ def training(
                     torch.maximum(gaussians.max_radii2D, radii),
                     gaussians.max_radii2D,
                 )
-                gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+                gaussians.add_densification_stats(
+                    viewspace_point_tensor,
+                    vis_filter_for_stats if vis_filter_for_stats is not None else visibility_filter,
+                )
 
                 if (
                     iteration > opt.densify_from_iter

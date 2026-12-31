@@ -217,6 +217,9 @@ class OuterShellBundle:
         default_factory=lambda: np.zeros((0,), dtype=np.float32)
     )
     face_w_in: NDArray[np.float32] = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
+    dynamic_blend_face_mask: NDArray[np.bool_] = field(
+        default_factory=lambda: np.zeros((0,), dtype=np.bool_)
+    )
 
 
 def smooth_step_cos(t: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -1375,6 +1378,27 @@ def build_outer_shell_bundle(
         topo.eyeball_faces | topo.inner_mouth_faces | topo.teeth_faces | topo.aperture_faces
     ).astype(np.bool_)
     oral_cavity_face_mask = (topo.inner_mouth_faces | topo.teeth_faces).astype(np.bool_)
+    face_w_in_arr = vert_w_in[faces].mean(axis=1).astype(np.float32)
+    brow_y_max = float(anatomy.eye_mid[1] + 0.35 * anatomy.interocular_m)
+    chin_y_min = float(anatomy.chin_bottom_y + 0.006)
+    core_dyn_skin = (
+        topo.exterior_skin_faces
+        & (face_w_in_arr >= 0.80)
+        & (f_centers[:, 1] <= brow_y_max)
+        & (f_centers[:, 1] >= chin_y_min)
+        & (f_centers[:, 2] > float(anatomy.eye_mid[2]) - 0.015)
+    )
+    dynamic_blend_face_mask = (
+        (
+            topo.eyelid_faces
+            | topo.lips_tight_faces
+            | topo.inner_mouth_faces
+            | topo.teeth_faces
+            | core_dyn_skin
+        )
+        & (~topo.eyeball_faces)
+        & (topo.inner_mouth_faces | topo.teeth_faces | (face_w_in_arr >= 0.78))
+    ).astype(np.bool_)
 
     return OuterShellBundle(
         outer_pos_up=kept_pos,
@@ -1415,7 +1439,8 @@ def build_outer_shell_bundle(
         teeth_face_mask=topo.teeth_faces.astype(np.bool_),
         lips_tight_face_mask=topo.lips_tight_faces.astype(np.bool_),
         inner_surfel_weight=np.concatenate(surfel_list, axis=0).astype(np.float32),
-        face_w_in=vert_w_in[faces].mean(axis=1).astype(np.float32),
+        face_w_in=face_w_in_arr,
+        dynamic_blend_face_mask=dynamic_blend_face_mask,
     )
 
 
@@ -1463,6 +1488,7 @@ def save_outer_shell_npz(bundle: OuterShellBundle, output_path: Path) -> None:
         lips_tight_face_mask=bundle.lips_tight_face_mask,
         inner_surfel_weight=bundle.inner_surfel_weight,
         face_w_in=bundle.face_w_in,
+        dynamic_blend_face_mask=bundle.dynamic_blend_face_mask,
     )
 
 
@@ -1590,5 +1616,10 @@ def load_outer_shell_npz(npz_path: Path) -> OuterShellBundle:
                 np.asarray(data["face_w_in"], dtype=np.float32)
                 if "face_w_in" in data
                 else np.zeros((base_nf,), dtype=np.float32)
+            ),
+            dynamic_blend_face_mask=(
+                np.asarray(data["dynamic_blend_face_mask"], dtype=np.bool_)
+                if "dynamic_blend_face_mask" in data
+                else np.zeros((base_nf,), dtype=np.bool_)
             ),
         )

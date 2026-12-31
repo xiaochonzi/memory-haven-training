@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
-from p1_training.enums import Gva3Const, WebBinaryMagic
+from p1_training.enums import Gva3Const, Gvb1Const, WebBinaryMagic
 
 GVA_HEADER_BYTES: int = 16
 GVA2_FLOATS_PER_SPLAT: int = 60
@@ -275,4 +275,143 @@ def expected_gva3_size(n_splats: int) -> int:
         + sum(pad(x) for x in (n_splats * 12, n_splats * 8, n_splats * 6, n_splats, n_splats * 6))
         + pad(n_splats * n_sh)
         + pad(n_splats * 2)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ReducedBlendshapesData:
+    """Sparse per-splat reduced Gaussian blendshape deltas and tiny expression MLP weights."""
+
+    total_splats: int
+    active_indices: NDArray[np.uint32]
+    dxyz: NDArray[np.float32]
+    ddc: NDArray[np.float32]
+    mlp_w1: NDArray[np.float32]
+    mlp_b1: NDArray[np.float32]
+    mlp_w2: NDArray[np.float32]
+    mlp_b2: NDArray[np.float32]
+
+    @property
+    def n_active(self) -> int:
+        """Return the count of active blendshape splats."""
+        return int(self.active_indices.shape[0])
+
+    @property
+    def num_bases(self) -> int:
+        """Return the number of reduced blendshape bases K."""
+        return int(self.mlp_w2.shape[0])
+
+    @property
+    def cond_dim(self) -> int:
+        """Return the input conditioning dimension C (expr + jaw_pose)."""
+        return int(self.mlp_w1.shape[1])
+
+    @property
+    def hidden_dim(self) -> int:
+        """Return the MLP hidden layer width H."""
+        return int(self.mlp_w1.shape[0])
+
+
+def encode_gvb1_bytes(data: ReducedBlendshapesData) -> bytes:
+    """Encode sparse reduced Gaussian blendshapes and MLP weights into compact ``GVB1`` bytes."""
+    m = data.n_active
+    k = data.num_bases
+    c = data.cond_dim
+    h = data.hidden_dim
+    if data.dxyz.shape != (m, k, 3) or data.ddc.shape != (m, k, 3):
+        msg = f"Expected dxyz/ddc shape ({m}, {k}, 3), got {data.dxyz.shape} and {data.ddc.shape}"
+        raise ValueError(msg)
+    if data.mlp_w1.shape != (h, c) or data.mlp_b1.shape != (h,):
+        msg = f"Unexpected MLP layer 1 shapes: w1={data.mlp_w1.shape}, b1={data.mlp_b1.shape}"
+        raise ValueError(msg)
+    if data.mlp_w2.shape != (k, h) or data.mlp_b2.shape != (k,):
+        msg = f"Unexpected MLP layer 2 shapes: w2={data.mlp_w2.shape}, b2={data.mlp_b2.shape}"
+        raise ValueError(msg)
+
+    q_max = float(Gvb1Const.INT8_MAX)
+    if m > 0:
+        dxyz_scale = np.maximum(np.abs(data.dxyz).max(axis=(0, 2)), MIN_SH_ABSMAX).astype("<f4")
+        ddc_scale = np.maximum(np.abs(data.ddc).max(axis=(0, 2)), MIN_SH_ABSMAX).astype("<f4")
+        dxyz_q = np.clip(
+            np.rint(data.dxyz / dxyz_scale[None, :, None] * q_max), -q_max, q_max
+        ).astype("i1")
+        ddc_q = np.clip(np.rint(data.ddc / ddc_scale[None, :, None] * q_max), -q_max, q_max).astype(
+            "i1"
+        )
+    else:
+        dxyz_scale = np.full((k,), MIN_SH_ABSMAX, dtype="<f4")
+        ddc_scale = np.full((k,), MIN_SH_ABSMAX, dtype="<f4")
+        dxyz_q = np.zeros((0, k, 3), dtype="i1")
+        ddc_q = np.zeros((0, k, 3), dtype="i1")
+
+    header = WebBinaryMagic.GV_BLENDSHAPES.value.encode("ascii") + struct.pack(
+        "<6I", data.total_splats, m, k, c, h, 0
+    )
+    header += b"\x00" * (int(Gvb1Const.HEADER_BYTES) - len(header))
+    sections: list[bytes] = [
+        np.ascontiguousarray(dxyz_scale, dtype="<f4").tobytes(),
+        np.ascontiguousarray(ddc_scale, dtype="<f4").tobytes(),
+        np.ascontiguousarray(data.mlp_w1, dtype="<f4").tobytes(),
+        np.ascontiguousarray(data.mlp_b1, dtype="<f4").tobytes(),
+        np.ascontiguousarray(data.mlp_w2, dtype="<f4").tobytes(),
+        np.ascontiguousarray(data.mlp_b2, dtype="<f4").tobytes(),
+        np.ascontiguousarray(data.active_indices, dtype="<u4").tobytes(),
+        np.ascontiguousarray(dxyz_q).tobytes(),
+        np.ascontiguousarray(ddc_q).tobytes(),
+    ]
+    return header + b"".join(_pad4(s) for s in sections)
+
+
+def decode_gvb1_bytes(buf: bytes) -> ReducedBlendshapesData:
+    """Decode compact ``GVB1`` bytes into float32 blendshape arrays and MLP weights."""
+    magic = buf[:4].decode("ascii", errors="replace")
+    if magic != WebBinaryMagic.GV_BLENDSHAPES.value:
+        msg = f"Unsupported gv_blendshapes magic {magic!r} (expected GVB1)"
+        raise ValueError(msg)
+    total_splats, m, k, c, h, _flags = struct.unpack("<6I", buf[4:28])
+    off = int(Gvb1Const.HEADER_BYTES)
+    dxyz_scale_raw, off = _read(buf, off, k, "<f4")
+    ddc_scale_raw, off = _read(buf, off, k, "<f4")
+    w1_raw, off = _read(buf, off, h * c, "<f4")
+    b1_raw, off = _read(buf, off, h, "<f4")
+    w2_raw, off = _read(buf, off, k * h, "<f4")
+    b2_raw, off = _read(buf, off, k, "<f4")
+    idx_raw, off = _read(buf, off, m, "<u4")
+    dxyz_q_raw, off = _read(buf, off, m * k * 3, "i1")
+    ddc_q_raw, _ = _read(buf, off, m * k * 3, "i1")
+
+    q_max = float(Gvb1Const.INT8_MAX)
+    dxyz_scale = dxyz_scale_raw.astype(np.float32).reshape(1, k, 1)
+    ddc_scale = ddc_scale_raw.astype(np.float32).reshape(1, k, 1)
+    dxyz = (dxyz_q_raw.astype(np.float32).reshape(m, k, 3) / q_max) * dxyz_scale
+    ddc = (ddc_q_raw.astype(np.float32).reshape(m, k, 3) / q_max) * ddc_scale
+    return ReducedBlendshapesData(
+        total_splats=int(total_splats),
+        active_indices=idx_raw.astype(np.uint32).reshape(m),
+        dxyz=dxyz.astype(np.float32),
+        ddc=ddc.astype(np.float32),
+        mlp_w1=w1_raw.astype(np.float32).reshape(h, c),
+        mlp_b1=b1_raw.astype(np.float32).reshape(h),
+        mlp_w2=w2_raw.astype(np.float32).reshape(k, h),
+        mlp_b2=b2_raw.astype(np.float32).reshape(k),
+    )
+
+
+def expected_gvb1_size(n_active: int, num_bases: int, cond_dim: int, hidden_dim: int) -> int:
+    """Return the exact ``GVB1`` byte size for the given blendshape dimensions."""
+
+    def pad(nbytes: int) -> int:
+        return nbytes + ((-nbytes) % 4)
+
+    return (
+        int(Gvb1Const.HEADER_BYTES)
+        + pad(num_bases * 4)
+        + pad(num_bases * 4)
+        + pad(hidden_dim * cond_dim * 4)
+        + pad(hidden_dim * 4)
+        + pad(num_bases * hidden_dim * 4)
+        + pad(num_bases * 4)
+        + pad(n_active * 4)
+        + pad(n_active * num_bases * 3)
+        + pad(n_active * num_bases * 3)
     )

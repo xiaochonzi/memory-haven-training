@@ -53,6 +53,7 @@ class GaussianModel:
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
         self._opacity = torch.empty(0)
+        self._bs_delta = None
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
@@ -434,7 +435,7 @@ class GaussianModel:
             # make sure each face is bound to at least one point after pruning
             binding_to_prune = self.binding[mask]
             counter_prune = torch.zeros_like(self.binding_counter)
-            counter_prune.scatter_add_(0, binding_to_prune, torch.ones_like(binding_to_prune, dtype=torch.int32, device="cuda"))
+            counter_prune.scatter_add_(0, binding_to_prune, torch.ones_like(binding_to_prune, dtype=torch.int32, device=self._xyz.device))
             mask_redundant = (self.binding_counter - counter_prune) > 0
             mask[mask.clone()] = mask_redundant[binding_to_prune]
 
@@ -447,6 +448,10 @@ class GaussianModel:
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
+        if "bs_delta" in optimizable_tensors:
+            self._bs_delta = optimizable_tensors["bs_delta"]
+        elif self._bs_delta is not None and self._bs_delta.shape[0] == valid_points_mask.shape[0]:
+            self._bs_delta = nn.Parameter(self._bs_delta.data[valid_points_mask].clone().requires_grad_(True))
 
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
 
@@ -455,7 +460,7 @@ class GaussianModel:
 
         if self.binding is not None:
             # Toyota Motor Europe NV/SA and its affiliated companies retain all intellectual property and proprietary rights in and to the following code lines and related documentation. Any commercial use, reproduction, disclosure or distribution of these code lines and related documentation without an express license agreement from Toyota Motor Europe NV/SA is strictly prohibited.
-            self.binding_counter.scatter_add_(0, self.binding[mask], -torch.ones_like(self.binding[mask], dtype=torch.int32, device="cuda"))
+            self.binding_counter.scatter_add_(0, self.binding[mask], -torch.ones_like(self.binding[mask], dtype=torch.int32, device=self._xyz.device))
             self.binding = self.binding[valid_points_mask]
         self._aux_prune(valid_points_mask)
 
@@ -485,13 +490,15 @@ class GaussianModel:
 
         return optimizable_tensors
 
-    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation):
+    def densification_postfix(self, new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_bs_delta=None):
         d = {"xyz": new_xyz,
         "f_dc": new_features_dc,
         "f_rest": new_features_rest,
         "opacity": new_opacities,
         "scaling" : new_scaling,
         "rotation" : new_rotation}
+        if new_bs_delta is not None:
+            d["bs_delta"] = new_bs_delta
 
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
         self._xyz = optimizable_tensors["xyz"]
@@ -500,15 +507,20 @@ class GaussianModel:
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
+        if "bs_delta" in optimizable_tensors:
+            self._bs_delta = optimizable_tensors["bs_delta"]
+        elif new_bs_delta is not None and self._bs_delta is not None:
+            self._bs_delta = nn.Parameter(torch.cat((self._bs_delta.data, new_bs_delta), dim=0).requires_grad_(True))
 
-        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+        dev = self._xyz.device
+        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device=dev)
+        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device=dev)
+        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device=dev)
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
-        padded_grad = torch.zeros((n_init_points), device="cuda")
+        padded_grad = torch.zeros((n_init_points), device=self._xyz.device)
         padded_grad[:grads.shape[0]] = grads.squeeze()
         selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
         selected_pts_mask = torch.logical_and(selected_pts_mask,
@@ -520,7 +532,7 @@ class GaussianModel:
             # Convert world-meter Gaussian stds to face-local coordinates before adding to self._xyz!
             face_sc_rep = self.face_scaling[self.binding[selected_pts_mask]].repeat(N, 1).clamp_min(1e-5)
             stds = stds / face_sc_rep
-        means =torch.zeros((stds.size(0), 3),device="cuda")
+        means =torch.zeros((stds.size(0), 3),device=self._xyz.device)
         samples = torch.normal(mean=means, std=stds)
         rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
         new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self._xyz[selected_pts_mask].repeat(N, 1)
@@ -534,16 +546,21 @@ class GaussianModel:
         new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
         new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
         new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
+        new_bs_delta = (
+            self._bs_delta[selected_pts_mask].repeat(N, 1, 1)
+            if self._bs_delta is not None
+            else None
+        )
         if self.binding is not None:
             # Toyota Motor Europe NV/SA and its affiliated companies retain all intellectual property and proprietary rights in and to the following code lines and related documentation. Any commercial use, reproduction, disclosure or distribution of these code lines and related documentation without an express license agreement from Toyota Motor Europe NV/SA is strictly prohibited.
             new_binding = self.binding[selected_pts_mask].repeat(N)
             self.binding = torch.cat((self.binding, new_binding))
-            self.binding_counter.scatter_add_(0, new_binding, torch.ones_like(new_binding, dtype=torch.int32, device="cuda"))
+            self.binding_counter.scatter_add_(0, new_binding, torch.ones_like(new_binding, dtype=torch.int32, device=new_binding.device))
         self._aux_append(selected_pts_mask, repeat=N, relax_core_anchor=True)
 
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_bs_delta=new_bs_delta)
 
-        prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
+        prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device=self._xyz.device, dtype=bool)))
         self.prune_points(prune_filter)
 
     def densify_and_clone(self, grads, grad_threshold, scene_extent):
@@ -559,14 +576,19 @@ class GaussianModel:
         new_opacities = self._opacity[selected_pts_mask]
         new_scaling = self._scaling[selected_pts_mask]
         new_rotation = self._rotation[selected_pts_mask]
+        new_bs_delta = (
+            self._bs_delta[selected_pts_mask]
+            if self._bs_delta is not None
+            else None
+        )
         if self.binding is not None:
             # Toyota Motor Europe NV/SA and its affiliated companies retain all intellectual property and proprietary rights in and to the following code lines and related documentation. Any commercial use, reproduction, disclosure or distribution of these code lines and related documentation without an express license agreement from Toyota Motor Europe NV/SA is strictly prohibited.
             new_binding = self.binding[selected_pts_mask]
             self.binding = torch.cat((self.binding, new_binding))
-            self.binding_counter.scatter_add_(0, new_binding, torch.ones_like(new_binding, dtype=torch.int32, device="cuda"))
+            self.binding_counter.scatter_add_(0, new_binding, torch.ones_like(new_binding, dtype=torch.int32, device=new_binding.device))
         self._aux_append(selected_pts_mask, repeat=1)
         
-        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation)
+        self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_bs_delta=new_bs_delta)
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         grads = self.xyz_gradient_accum / self.denom
@@ -589,10 +611,27 @@ class GaussianModel:
         raw_grad = viewspace_point_tensor.grad
         if raw_grad is None:
             return
+        ndc_scale = getattr(viewspace_point_tensor, "_ndc_scale", None)
+        if raw_grad.ndim == 3 and raw_grad.shape[0] > 1:
+            bsz = int(raw_grad.shape[0])
+            grad_xy = raw_grad[:, :n_inner, :2] * float(bsz)
+            if ndc_scale is not None:
+                sx, sy = ndc_scale
+                gnorm = torch.hypot(grad_xy[..., 0] * sx, grad_xy[..., 1] * sy)
+            else:
+                gnorm = torch.norm(grad_xy, dim=-1)
+            if update_filter.ndim == 2:
+                vis_f = update_filter.to(gnorm.dtype)
+                self.xyz_gradient_accum += (gnorm * vis_f).sum(dim=0).unsqueeze(-1)
+                self.denom += vis_f.sum(dim=0).unsqueeze(-1)
+            else:
+                gnorm_mean = gnorm.mean(dim=0)
+                self.xyz_gradient_accum[update_filter] += gnorm_mean[update_filter].unsqueeze(-1)
+                self.denom[update_filter] += 1
+            return
         if raw_grad.ndim == 3:
             raw_grad = raw_grad.squeeze(0)
         grad_xy = raw_grad[:n_inner, :2]
-        ndc_scale = getattr(viewspace_point_tensor, "_ndc_scale", None)
         if ndc_scale is not None:
             sx, sy = ndc_scale
             gx = grad_xy[update_filter, 0] * sx

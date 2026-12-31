@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 
 from p1_training.assets import check_flame_assets
-from p1_training.enums import REQUIRED_FLAME_STATIC_FILES, FlameTopologyConst, PipelineStage
+from p1_training.enums import (
+    REQUIRED_FLAME_STATIC_FILES,
+    FlameTopologyConst,
+    Gvb1Const,
+    PipelineStage,
+    WebBinaryMagic,
+)
 from p1_training.paths import (
     FLAME_ASSETS_DIR,
     GAUSSIAN_AVATARS_DIR,
@@ -16,6 +22,7 @@ from p1_training.paths import (
     build_pipeline_paths,
     discover_takes,
 )
+from p1_training.schemas import MergeManifest, TrainingConfig, WebExportSummary
 from p1_training.train_gv import verify_gaussian_avatars_patches
 
 
@@ -71,10 +78,40 @@ def test_discover_takes_auto_and_explicit(tmp_path: Path) -> None:
         discover_takes(tmp_path, explicit_takes=["take_0099"])
 
 
-def test_enums_values() -> None:
-    """Verify key pipeline stage and FLAME topology enum values."""
+def test_enums_and_schema_defaults() -> None:
+    """Verify pipeline enums and default values on TrainingConfig, MergeManifest, and export."""
     assert PipelineStage.FETCH_ASSETS.value == "fetch-assets"
     assert PipelineStage.EXPORT_WEB.value == "export-web"
+    assert WebBinaryMagic.GV_BLENDSHAPES.value == "GVB1"
+    assert int(Gvb1Const.DEFAULT_NUM_BASES) == 6
     assert int(FlameTopologyConst.NUM_VERTS) == 5143
     assert int(FlameTopologyConst.NUM_FACES) == 10144
     assert int(FlameTopologyConst.DRIVE_STRIDE) == 118
+
+    cfg = TrainingConfig()
+    assert cfg.orbit_batch_size == 4
+    assert cfg.enable_reduced_blendshapes is True
+    assert cfg.num_blendshape_bases == 6
+
+    manifest = MergeManifest(
+        total_frames=10,
+        orbit_frames=5,
+        total_timesteps=6,
+        takes=[],
+    )
+    assert manifest.backproj_teeth_colored == 0
+    assert manifest.backproj_sclera_colored == 0
+    assert manifest.backproj_teeth_frames_used == 0
+    assert manifest.backproj_sclera_frames_used == 0
+
+    summary = WebExportSummary(
+        iteration=30_000,
+        gaussian_count=100,
+        face_count=10144,
+        gv_avatar_path=Path("/tmp/gv_avatar.bin"),
+        flame_model_path=Path("/tmp/flame_model.bin"),
+        drive_track_paths={},
+        used_finetuned_params=True,
+    )
+    assert summary.gv_blendshapes_path is None
+    assert summary.blendshape_active_splats == 0

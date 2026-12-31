@@ -45,7 +45,11 @@ from p1_training.outer_shell import (
     load_outer_shell_npz,
 )
 from p1_training.schemas import MergeManifest, P1PipelinePaths, WebExportSummary
-from p1_training.web_codec import compress_gv_avatar_bytes
+from p1_training.web_codec import (
+    ReducedBlendshapesData,
+    compress_gv_avatar_bytes,
+    encode_gvb1_bytes,
+)
 
 LEGACY_WEB_TAKE_FILENAMES: dict[str, str] = {
     "take_0002": "drive_take2.bin",
@@ -1305,6 +1309,7 @@ def harmonize_trained_inner_with_outer_shell(
     lbs_weights: NDArray[np.float32],
     canonical_translation: NDArray[np.float32],
     outer_bundle: OuterShellBundle | None,
+    out_keep_mask: list[NDArray[np.bool_]] | None = None,
 ) -> tuple[
     NDArray[np.float32],
     NDArray[np.float32],
@@ -1555,6 +1560,8 @@ def harmonize_trained_inner_with_outer_shell(
 
     local_xyz_out = (metric_xyz / sf_inner[:, None].astype(np.float64)).astype(np.float32)
     keep = op_out >= MIN_EXPORT_INNER_OPACITY
+    if out_keep_mask is not None:
+        out_keep_mask.append(keep)
     return (
         local_xyz_out[keep],
         local_rot_wxyz[keep],
@@ -1699,6 +1706,7 @@ def export_web_bundle(
         )
         raw_binding = cast(NDArray[np.int32], model.binding.detach().cpu().numpy().astype(np.int32))
 
+        keep_mask_box: list[NDArray[np.bool_]] = []
         (
             local_xyz,
             rot,
@@ -1721,6 +1729,10 @@ def export_web_bundle(
             lbs_weights=lbs_weights,
             canonical_translation=t_orbit0,
             outer_bundle=outer_bundle,
+            out_keep_mask=keep_mask_box,
+        )
+        inner_keep_mask = (
+            keep_mask_box[0] if keep_mask_box else np.ones(n_raw_inner, dtype=np.bool_)
         )
 
         outer_count = 0
@@ -1854,6 +1866,50 @@ def export_web_bundle(
         else:
             gv_avatar_path.write_bytes(gva2_bytes)
 
+        gv_blendshapes_path: Path | None = None
+        blendshape_active_splats = 0
+        bs_delta_tensor = getattr(model, "_bs_delta", None)
+        bs_mlp_mod = getattr(model, "bs_mlp", None)
+        if bs_delta_tensor is not None and bs_mlp_mod is not None:
+            raw_bs_np = cast(
+                NDArray[np.float32],
+                bs_delta_tensor.detach().cpu().numpy().astype(np.float32),
+            )
+            if raw_bs_np.shape[0] == n_raw_inner:
+                kept_bs = raw_bs_np[inner_keep_mask]
+                aux_mask_t = model.point_aux.get("bs_mask") if hasattr(model, "point_aux") else None
+                if aux_mask_t is not None and int(aux_mask_t.shape[0]) == n_raw_inner:
+                    kept_mask = (
+                        aux_mask_t.detach().cpu().numpy().astype(np.float32)[inner_keep_mask] > 0.5
+                    )
+                else:
+                    kept_mask = np.ones(kept_bs.shape[0], dtype=np.bool_)
+                nonzero_mask = np.max(np.abs(kept_bs), axis=(1, 2)) > 1e-7
+                active_idx = np.where(kept_mask & nonzero_mask)[0].astype(np.uint32)
+                w_dict = bs_mlp_mod.export_numpy_weights()
+                w1_np = cast(NDArray[np.float32], w_dict["w1"])
+                b1_np = cast(NDArray[np.float32], w_dict["b1"])
+                w2_np = cast(NDArray[np.float32], w_dict["w2"])
+                b2_np = cast(NDArray[np.float32], w_dict["b2"])
+                bs_data = ReducedBlendshapesData(
+                    total_splats=n_total_splats,
+                    active_indices=active_idx,
+                    dxyz=kept_bs[active_idx, :, :3].astype(np.float32),
+                    ddc=kept_bs[active_idx, :, 3:6].astype(np.float32),
+                    mlp_w1=w1_np.astype(np.float32),
+                    mlp_b1=b1_np.astype(np.float32),
+                    mlp_w2=w2_np.astype(np.float32),
+                    mlp_b2=b2_np.astype(np.float32),
+                )
+                gvb1_bytes = encode_gvb1_bytes(bs_data)
+                gv_blendshapes_path = paths.web_out_dir / "gv_blendshapes.bin"
+                gv_blendshapes_path.write_bytes(gvb1_bytes)
+                blendshape_active_splats = int(active_idx.shape[0])
+                print(
+                    f"[export-web] GVB1 {blendshape_active_splats:,} active splats, "
+                    f"K={bs_data.num_bases}, {len(gvb1_bytes):,} bytes"
+                )
+
         expr_all = cast(NDArray[np.float32], fp["expr"].detach().cpu().numpy().astype(np.float32))
         rot_all = cast(
             NDArray[np.float32], fp["rotation"].detach().cpu().numpy().astype(np.float32)
@@ -1952,4 +2008,6 @@ def export_web_bundle(
         drive_track_paths=drive_paths,
         outer_shell_splat_count=outer_count,
         used_finetuned_params=True,
+        gv_blendshapes_path=gv_blendshapes_path,
+        blendshape_active_splats=blendshape_active_splats,
     )
