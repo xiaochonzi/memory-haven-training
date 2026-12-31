@@ -632,6 +632,12 @@ def training(
 
     ema_loss_for_log = 0.0
     train_wall_t0 = _time.perf_counter()
+    lpips_amp_dtype = (
+        torch.bfloat16
+        if (torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    eff_bs_warmup_iter = min(BS_WARMUP_ITER, max(800, int(opt.iterations * 0.08)))
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
@@ -689,7 +695,7 @@ def training(
         if hasattr(gaussians, "set_blendshapes_frozen") and getattr(
             gaussians, "enable_reduced_blendshapes", False
         ):
-            gaussians.set_blendshapes_frozen(iteration <= BS_WARMUP_ITER)
+            gaussians.set_blendshapes_frozen(iteration <= eff_bs_warmup_iter)
 
         if iteration % 1000 == 0 and not getattr(gaussians, "is_warm_started", False):
             gaussians.oneupSHdegree()
@@ -794,7 +800,9 @@ def training(
 
             roi_terms = []
             edge_terms = []
-            lpips_terms = []
+            lpips_crops_p = []
+            lpips_crops_g = []
+            lpips_sharps = []
             for bi, cam_i in enumerate(batch_cams):
                 roi_meta_i = getattr(cam_i, "roi_meta", None)
                 if not isinstance(roi_meta_i, dict):
@@ -846,7 +854,7 @@ def training(
                                     and (iteration % ORBIT_LPIPS_EVERY_N == 0)
                                     and orbit_az_abs <= 80.0
                                     and orbit_sharp >= 0.35
-                                    and len(lpips_terms) < 2
+                                    and len(lpips_crops_p) < 2
                                 ):
                                     bx0, by0, bx1, by1 = scaled_box
                                     cw = min(ORBIT_LPIPS_CROP_PX, bx1 - bx0)
@@ -870,15 +878,11 @@ def training(
                                             * w_crop
                                             + gt_b[bi, :, ry0 : ry0 + ch, rx0 : rx0 + cw].detach()
                                             * (1.0 - w_crop)
-                                        ).unsqueeze(0)
-                                        g_crop = gt_b[
-                                            bi, :, ry0 : ry0 + ch, rx0 : rx0 + cw
-                                        ].unsqueeze(0)
-                                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                                            lpips_val = lpips_criterion(p_crop, g_crop).mean()
-                                        lpips_terms.append(
-                                            lpips_val.float() * LAMBDA_ORBIT_LPIPS * orbit_sharp
                                         )
+                                        g_crop = gt_b[bi, :, ry0 : ry0 + ch, rx0 : rx0 + cw]
+                                        lpips_crops_p.append(p_crop)
+                                        lpips_crops_g.append(g_crop)
+                                        lpips_sharps.append(orbit_sharp)
                             roi_w_tot_i += w_roi
                 if roi_acc_i is not None and roi_w_tot_i > 0.0:
                     roi_terms.append(roi_acc_i / max(1.0, roi_w_tot_i * 0.5))
@@ -890,8 +894,29 @@ def training(
                 losses["roi"] = torch.stack(roi_terms).mean()
             if edge_terms:
                 losses["edge"] = torch.stack(edge_terms).mean()
-            if lpips_terms:
-                losses["lpips"] = torch.stack(lpips_terms).mean()
+            if lpips_crops_p:
+                # Batch equal-sized crops into ONE VGG-LPIPS forward pass under native bf16/fp16
+                same_crop_hw = all(c.shape == lpips_crops_p[0].shape for c in lpips_crops_p)
+                if same_crop_hw and len(lpips_crops_p) > 1:
+                    p_cat = torch.stack(lpips_crops_p, dim=0)
+                    g_cat = torch.stack(lpips_crops_g, dim=0)
+                    w_vec = torch.tensor(
+                        lpips_sharps, dtype=torch.float32, device=p_cat.device
+                    )
+                    with torch.amp.autocast("cuda", dtype=lpips_amp_dtype):
+                        lp_per = (
+                            lpips_criterion(p_cat, g_cat)
+                            .reshape(len(lpips_crops_p), -1)
+                            .mean(dim=1)
+                        )
+                    losses["lpips"] = (lp_per.float() * w_vec).mean() * LAMBDA_ORBIT_LPIPS
+                else:
+                    lp_terms = []
+                    for p_c, g_c, sh_w in zip(lpips_crops_p, lpips_crops_g, lpips_sharps):
+                        with torch.amp.autocast("cuda", dtype=lpips_amp_dtype):
+                            lp_v = lpips_criterion(p_c.unsqueeze(0), g_c.unsqueeze(0)).mean()
+                        lp_terms.append(lp_v.float() * LAMBDA_ORBIT_LPIPS * sh_w)
+                    losses["lpips"] = torch.stack(lp_terms).mean()
             roi_meta = None
         else:
             cached_rgb_u8 = getattr(viewpoint_cam, "_cached_rgb_u8", None)
@@ -1058,7 +1083,7 @@ def training(
                                         g_crop = gt_image[
                                             :, ry0 : ry0 + ch, rx0 : rx0 + cw
                                         ].unsqueeze(0)
-                                        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                                        with torch.amp.autocast("cuda", dtype=lpips_amp_dtype):
                                             lpips_val = lpips_criterion(p_crop, g_crop).mean()
                                         losses["lpips"] = (
                                             lpips_val.float() * LAMBDA_ORBIT_LPIPS * orbit_sharp
@@ -1360,6 +1385,14 @@ def training(
             if iteration < opt.iterations:
                 gaussians.optimizer.step()
                 gaussians.optimizer.zero_grad(set_to_none=True)
+                bs_opt = getattr(gaussians, "bs_optimizer", None)
+                if (
+                    bs_opt is not None
+                    and int(getattr(viewpoint_cam, "timestep", 0)) > 0
+                    and iteration > eff_bs_warmup_iter
+                ):
+                    bs_opt.step()
+                    bs_opt.zero_grad(set_to_none=True)
                 if lighting_optimizer is not None:
                     lighting_optimizer.step()
                     lighting_optimizer.zero_grad(set_to_none=True)

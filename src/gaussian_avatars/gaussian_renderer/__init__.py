@@ -158,17 +158,37 @@ class OuterShellCoRasterState:
         return posed_xyz, self.head_opacity, self.head_scale_up, posed_quat, self.head_shs
 
 
-def _reduce_gsplat_radii(raw_radii: torch.Tensor) -> torch.Tensor:
-    """Normalize gsplat ``meta['radii']`` across v1.4 ``(C, N)`` and v1.5+ ``(C, N, 2)``.
+def _reduce_gsplat_radii(raw_radii: torch.Tensor, *, packed: bool = False) -> torch.Tensor:
+    """Normalize gsplat ``meta['radii']`` across v1.4/v1.5+ and packed/unpacked layouts.
 
-    gsplat 1.5+ returns 2D per-axis screen-space radii ``(C, N, 2)`` where culled Gaussians
-    have either axis ``<= 0``. Reducing to scalar ``(C, N)`` keeps ``visibility_filter``,
-    ``radii``, ``max_radii2D``, and densification statistics strictly shape-consistent.
+    - Unpacked (``packed=False``): v1.4 returns ``(C, N)``, v1.5+ returns ``(C, N, 2)``.
+    - Packed (``packed=True``): v1.4 returns ``(nnz,)``, v1.5+ returns ``(nnz, 2)``.
     """
-    if raw_radii.ndim == 3:
+    is_2d_axes = (raw_radii.ndim == 2) if packed else (raw_radii.ndim == 3)
+    if is_2d_axes:
         vis = raw_radii.amin(dim=-1) > 0
         return torch.where(vis, raw_radii.amax(dim=-1), torch.zeros_like(raw_radii[..., 0]))
     return raw_radii
+
+
+def _unpack_packed_radii(
+    raw_radii: torch.Tensor,
+    camera_ids: torch.Tensor,
+    gaussian_ids: torch.Tensor,
+    num_cams: int,
+    n_inner: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scatter packed gsplat radii into dense ``(C, n_inner)`` & ``(n_inner,)`` plus ``(nnz,)`` vis."""
+    scalar_r = _reduce_gsplat_radii(raw_radii, packed=True).to(dtype=torch.float32)
+    packed_vis = scalar_r > 0
+    inner_m = (gaussian_ids < n_inner) & packed_vis
+    radii_batch = scalar_r.new_zeros((num_cams, n_inner))
+    if inner_m.any():
+        c_idx = camera_ids[inner_m].to(dtype=torch.long)
+        g_idx = gaussian_ids[inner_m].to(dtype=torch.long)
+        radii_batch[c_idx, g_idx] = scalar_r[inner_m]
+    radii_max = radii_batch.amax(dim=0)
+    return radii_batch, radii_max, packed_vis
 
 
 def render(
@@ -265,7 +285,7 @@ def render(
             height=H,
             sh_degree=pc.active_sh_degree,
             backgrounds=bg_color.unsqueeze(0),
-            packed=False,
+            packed=True,
             absgrad=False,
             eps2d=0.3,
         )
@@ -277,7 +297,12 @@ def render(
         means2d._ndc_scale = (W * 0.5, H * 0.5)
         if use_lighting_adapter and lighting_adapter is not None:
             rendered_image = lighting_adapter.forward_image(rendered_image, take_index)
-        radii_inner = _reduce_gsplat_radii(meta["radii"]).squeeze(0)[:n_inner].to(dtype=torch.float32)
+        _, radii_inner, packed_vis = _unpack_packed_radii(
+            meta["radii"], meta["camera_ids"], meta["gaussian_ids"], 1, n_inner
+        )
+        means2d._packed_gaussian_ids = meta["gaussian_ids"]
+        means2d._packed_vis = packed_vis
+        means2d._packed_batch_size = 1
         return {
             "render": rendered_image,
             "alpha": rendered_alpha,
@@ -443,7 +468,7 @@ def render_batch(
             height=H,
             sh_degree=pc.active_sh_degree,
             backgrounds=bg_colors,
-            packed=False,
+            packed=True,
             absgrad=False,
             eps2d=0.3,
         )
@@ -453,8 +478,12 @@ def render_batch(
         if means2d.requires_grad:
             means2d.retain_grad()
         means2d._ndc_scale = (W * 0.5, H * 0.5)
-        radii_batch = _reduce_gsplat_radii(meta["radii"])[:, :n_inner]
-        radii_max = radii_batch.amax(dim=0).to(dtype=torch.float32)
+        radii_batch, radii_max, packed_vis = _unpack_packed_radii(
+            meta["radii"], meta["camera_ids"], meta["gaussian_ids"], bsz, n_inner
+        )
+        means2d._packed_gaussian_ids = meta["gaussian_ids"]
+        means2d._packed_vis = packed_vis
+        means2d._packed_batch_size = bsz
         return {
             "render": rendered_images,
             "alpha": rendered_alphas,

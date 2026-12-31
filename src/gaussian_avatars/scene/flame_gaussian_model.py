@@ -81,6 +81,8 @@ class FlameGaussianModel(GaussianModel):
             if self.enable_reduced_blendshapes
             else None
         )
+        self.bs_optimizer = None
+        self._bs_active_idx = None
         self._active_bs_weights = None
         self._bs_frozen = False
 
@@ -238,18 +240,39 @@ class FlameGaussianModel(GaussianModel):
                 torch.zeros((n_pts, self.num_blendshape_bases, 6), dtype=torch.float32, device="cuda")
                 .requires_grad_(True)
             )
-            if self.dynamic_blend_face_mask is not None and self.dynamic_blend_face_mask.numel() == total_faces:
-                bs_mask_t = self.dynamic_blend_face_mask[binding_t].to(dtype=torch.float32)
+            # Enforce surgical mouth-only mask (lips_tight | oral_cavity | teeth) even when loading
+            # cached outer_shell.npz archives whose older dynamic_blend_face_mask included skin!
+            mouth_only_m = torch.zeros((total_faces,), dtype=torch.bool, device="cuda")
+            for _attr in ("lips_tight_face_mask", "oral_cavity_face_mask", "teeth_face_mask"):
+                _m = getattr(self, _attr, None)
+                if _m is not None and _m.numel() == total_faces:
+                    mouth_only_m = mouth_only_m | _m
+            if self.eyeball_face_mask is not None and self.eyeball_face_mask.numel() == total_faces:
+                mouth_only_m = mouth_only_m & (~self.eyeball_face_mask)
+            if (
+                self.dynamic_blend_face_mask is not None
+                and self.dynamic_blend_face_mask.numel() == total_faces
+                and mouth_only_m.any()
+            ):
+                eff_dyn_mask = self.dynamic_blend_face_mask & mouth_only_m
+            elif mouth_only_m.any():
+                eff_dyn_mask = mouth_only_m
+            elif (
+                self.dynamic_blend_face_mask is not None
+                and self.dynamic_blend_face_mask.numel() == total_faces
+            ):
+                eff_dyn_mask = self.dynamic_blend_face_mask
             else:
-                fallback_m = torch.zeros((total_faces,), dtype=torch.bool, device="cuda")
-                for _attr in ("eyelid_face_mask", "lips_tight_face_mask", "oral_cavity_face_mask"):
-                    _m = getattr(self, _attr, None)
-                    if _m is not None and _m.numel() == total_faces:
-                        fallback_m = fallback_m | _m
-                if self.eyeball_face_mask is not None and self.eyeball_face_mask.numel() == total_faces:
-                    fallback_m = fallback_m & (~self.eyeball_face_mask)
-                bs_mask_t = fallback_m[binding_t].to(dtype=torch.float32)
+                eff_dyn_mask = torch.zeros((total_faces,), dtype=torch.bool, device="cuda")
+            self.dynamic_blend_face_mask = eff_dyn_mask
+            bs_mask_t = eff_dyn_mask[binding_t].to(dtype=torch.float32)
             self.point_aux["bs_mask"] = bs_mask_t
+            self._refresh_bs_active_idx()
+            active_bs_cnt = int(self._bs_active_idx.numel()) if self._bs_active_idx is not None else 0
+            print(
+                f"[Blendshapes] Enabled mouth-only ReducedBlendshapeMLP (K={self.num_blendshape_bases}) "
+                f"on {active_bs_cnt:,}/{n_pts:,} lip/oral/teeth splats"
+            )
         counts = self.binding_counter.float()
         growth = torch.full_like(counts, DENSIFY_GROWTH_SKIN)
         min_cap = torch.full_like(counts, DENSIFY_MIN_CAP_SKIN)
@@ -497,6 +520,13 @@ class FlameGaussianModel(GaussianModel):
         )
         self.update_mesh_properties(verts, verts_cano)
 
+    def _refresh_bs_active_idx(self):
+        bs_mask = self.point_aux.get("bs_mask") if hasattr(self, "point_aux") else None
+        if bs_mask is None or bs_mask.numel() == 0:
+            self._bs_active_idx = None
+            return
+        self._bs_active_idx = torch.nonzero(bs_mask > 0.5, as_tuple=False).squeeze(-1)
+
     def set_blendshapes_frozen(self, frozen: bool):
         self._bs_frozen = bool(frozen)
         if self._bs_delta is not None:
@@ -517,13 +547,17 @@ class FlameGaussianModel(GaussianModel):
             and self._bs_delta is not None
             and not self._bs_frozen
         ):
-            d_local = torch.einsum("k,nkd->nd", self._active_bs_weights, self._bs_delta[:, :, :3])
-            bs_mask = self.point_aux.get("bs_mask")
-            if bs_mask is not None and bs_mask.shape[0] == d_local.shape[0]:
-                d_local = d_local * bs_mask.unsqueeze(-1)
-            sf = self.face_scaling[self.binding].clamp_min(1e-5)
-            d_local = (d_local * sf).clamp(-BS_MAX_WORLD_DXYZ_M, BS_MAX_WORLD_DXYZ_M) / sf
-            local_xyz = local_xyz + d_local
+            idx = self._bs_active_idx
+            if idx is not None and idx.numel() > 0:
+                d_sub = torch.einsum("k,nkd->nd", self._active_bs_weights, self._bs_delta[idx, :, :3])
+                sf_sub = self.face_scaling[self.binding[idx]].clamp_min(1e-5)
+                d_sub = (d_sub * sf_sub).clamp(-BS_MAX_WORLD_DXYZ_M, BS_MAX_WORLD_DXYZ_M) / sf_sub
+                local_xyz = local_xyz.index_add(0, idx, d_sub)
+            elif idx is None:
+                d_local = torch.einsum("k,nkd->nd", self._active_bs_weights, self._bs_delta[:, :, :3])
+                sf = self.face_scaling[self.binding].clamp_min(1e-5)
+                d_local = (d_local * sf).clamp(-BS_MAX_WORLD_DXYZ_M, BS_MAX_WORLD_DXYZ_M) / sf
+                local_xyz = local_xyz + d_local
         xyz = torch.bmm(self.face_orien_mat[self.binding], local_xyz[..., None]).squeeze(-1)
         return xyz * self.face_scaling[self.binding] + self.face_center[self.binding]
 
@@ -535,12 +569,15 @@ class FlameGaussianModel(GaussianModel):
             and self._bs_delta is not None
             and not self._bs_frozen
         ):
-            d_dc = torch.einsum("k,nkd->nd", self._active_bs_weights, self._bs_delta[:, :, 3:6])
-            bs_mask = self.point_aux.get("bs_mask")
-            if bs_mask is not None and bs_mask.shape[0] == d_dc.shape[0]:
-                d_dc = d_dc * bs_mask.unsqueeze(-1)
-            d_dc = d_dc.clamp(-BS_MAX_DDC, BS_MAX_DDC)
-            features_dc = features_dc + d_dc.unsqueeze(1)
+            idx = self._bs_active_idx
+            if idx is not None and idx.numel() > 0:
+                d_sub = torch.einsum("k,nkd->nd", self._active_bs_weights, self._bs_delta[idx, :, 3:6])
+                d_sub = d_sub.clamp(-BS_MAX_DDC, BS_MAX_DDC)
+                features_dc = features_dc.index_add(0, idx, d_sub.unsqueeze(1))
+            elif idx is None:
+                d_dc = torch.einsum("k,nkd->nd", self._active_bs_weights, self._bs_delta[:, :, 3:6])
+                d_dc = d_dc.clamp(-BS_MAX_DDC, BS_MAX_DDC)
+                features_dc = features_dc + d_dc.unsqueeze(1)
         return torch.cat((features_dc, self._features_rest), dim=1)
 
     def compute_blendshape_reg_loss(self, lambda_dxyz: float, lambda_ddc: float, lambda_mlp: float):
@@ -551,12 +588,14 @@ class FlameGaussianModel(GaussianModel):
             or self._bs_frozen
         ):
             return None
-        bs_mask = self.point_aux.get("bs_mask")
-        if bs_mask is not None and bs_mask.shape[0] == self._bs_delta.shape[0]:
-            m_col = bs_mask.view(-1, 1, 1)
-            denom = bs_mask.sum().clamp_min(1.0) * float(self.num_blendshape_bases * 3)
-            dxyz_l2 = (self._bs_delta[:, :, :3].pow(2) * m_col).sum() / denom
-            ddc_l2 = (self._bs_delta[:, :, 3:6].pow(2) * m_col).sum() / denom
+        idx = self._bs_active_idx
+        if idx is not None:
+            if idx.numel() == 0:
+                mlp_l2 = sum(p.pow(2).mean() for p in self.bs_mlp.parameters())
+                return lambda_mlp * mlp_l2
+            sub = self._bs_delta[idx]
+            dxyz_l2 = sub[:, :, :3].pow(2).mean()
+            ddc_l2 = sub[:, :, 3:6].pow(2).mean()
         else:
             dxyz_l2 = self._bs_delta[:, :, :3].pow(2).mean()
             ddc_l2 = self._bs_delta[:, :, 3:6].pow(2).mean()
@@ -649,17 +688,21 @@ class FlameGaussianModel(GaussianModel):
                 self.point_aux["bs_mask"] = torch.ones(
                     (int(self._xyz.shape[0]),), dtype=torch.float32, device=self._xyz.device
                 )
+            self._refresh_bs_active_idx()
             if self.bs_mlp is None:
                 self.bs_mlp = ReducedBlendshapeMLP(num_bases=self.num_blendshape_bases).to(
                     self._xyz.device
                 )
             bs_delta_lr = float(getattr(training_args, "bs_delta_lr", 5e-4))
             bs_mlp_lr = float(getattr(training_args, "bs_mlp_lr", 1e-3))
-            self.optimizer.add_param_group(
-                {"params": [self._bs_delta], "lr": bs_delta_lr, "name": "bs_delta"}
-            )
-            self.optimizer.add_param_group(
-                {"params": list(self.bs_mlp.parameters()), "lr": bs_mlp_lr, "name": "bs_mlp"}
+            # Dedicated optimizer stepped strictly on dynamic frames (saves 56% Adam traffic on orbit steps)
+            self.bs_optimizer = torch.optim.Adam(
+                [
+                    {"params": [self._bs_delta], "lr": bs_delta_lr, "name": "bs_delta"},
+                    {"params": list(self.bs_mlp.parameters()), "lr": bs_mlp_lr, "name": "bs_mlp"},
+                ],
+                lr=0.0,
+                eps=1e-15,
             )
             if hasattr(self, "_attr_lr_base"):
                 self._attr_lr_base["bs_delta"] = bs_delta_lr
@@ -744,6 +787,7 @@ class FlameGaussianModel(GaussianModel):
                 bs_payload["bs_delta"].to(dtype=torch.float32, device=dev).requires_grad_(True)
             )
             self.point_aux["bs_mask"] = bs_payload["bs_mask"].to(dtype=torch.float32, device=dev)
+            self._refresh_bs_active_idx()
 
         if not kwargs['has_target']:
             # When there is no target motion specified, use the finetuned FLAME parameters.

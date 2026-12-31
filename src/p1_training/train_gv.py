@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -10,6 +11,27 @@ from pathlib import Path
 from p1_training.assets import require_flame_assets
 from p1_training.enums import PYTORCH_CUDA_ALLOC_CONF_VALUE
 from p1_training.schemas import P1PipelinePaths, TrainingConfig
+
+ORBIT_BATCH_FRACTION: float = 0.56
+MAX_EFFECTIVE_BATCH_LR_SCALE: float = 1.30
+BASE_POSITION_LR_INIT: float = 0.00014
+BASE_FEATURE_LR: float = 0.0020
+BASE_OPACITY_LR: float = 0.015
+BASE_SCALING_LR: float = 0.0045
+BASE_ROTATION_LR: float = 0.0008
+
+
+def compute_effective_batch_lr_scale(orbit_batch_size: int) -> float:
+    """Compute gentle ``sqrt(B_eff)`` learning-rate multiplier for batched orbit steps.
+
+    With 56% orbit sampling probability, ``orbit_batch_size=B`` increases the expected images per
+    iteration to ``B_eff = 1 + 0.56 * (B - 1)``. Scaling base LRs by ``min(1.30, sqrt(B_eff))``
+    preserves convergence quality when reducing total steps proportionally (e.g. 20k @ B=2/4).
+    """
+    if orbit_batch_size <= 1:
+        return 1.0
+    b_eff = 1.0 + ORBIT_BATCH_FRACTION * float(orbit_batch_size - 1)
+    return min(MAX_EFFECTIVE_BATCH_LR_SCALE, math.sqrt(b_eff))
 
 
 def verify_gaussian_avatars_patches(gaussian_avatars_dir: Path) -> None:
@@ -65,9 +87,11 @@ def run_gaussian_avatars_training(
         raise FileNotFoundError(msg)
 
     paths.gv_out_dir.mkdir(parents=True, exist_ok=True)
-    densify_from = min(600, max(300, cfg.iterations // 25))
+    densify_from = min(600, max(300, cfg.iterations // 30))
     densify_until = max(densify_from + 1000, int(cfg.iterations * 0.72))
+    densify_interval = 300 if cfg.iterations <= 22_000 else 400
     opacity_reset = max(3000, min(6000, cfg.iterations // 3))
+    lr_scale = compute_effective_batch_lr_scale(cfg.orbit_batch_size)
     cmd = [
         sys.executable,
         "train.py",
@@ -79,19 +103,19 @@ def run_gaussian_avatars_training(
         "--iterations",
         str(cfg.iterations),
         "--position_lr_init",
-        "0.00014",
+        f"{BASE_POSITION_LR_INIT * lr_scale:.7f}",
         "--position_lr_final",
         "0.0000016",
         "--position_lr_max_steps",
         str(cfg.iterations),
         "--feature_lr",
-        "0.0020",
+        f"{BASE_FEATURE_LR * lr_scale:.6f}",
         "--opacity_lr",
-        "0.015",
+        f"{BASE_OPACITY_LR * lr_scale:.6f}",
         "--scaling_lr",
-        "0.0045",
+        f"{BASE_SCALING_LR * lr_scale:.6f}",
         "--rotation_lr",
-        "0.0008",
+        f"{BASE_ROTATION_LR * lr_scale:.6f}",
         "--percent_dense",
         "0.00025",
         "--densify_from_iter",
@@ -99,7 +123,7 @@ def run_gaussian_avatars_training(
         "--densify_until_iter",
         str(densify_until),
         "--densification_interval",
-        "400",
+        str(densify_interval),
         "--opacity_reset_interval",
         str(opacity_reset),
         "--densify_grad_threshold",

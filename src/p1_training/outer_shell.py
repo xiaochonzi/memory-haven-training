@@ -1379,25 +1379,11 @@ def build_outer_shell_bundle(
     ).astype(np.bool_)
     oral_cavity_face_mask = (topo.inner_mouth_faces | topo.teeth_faces).astype(np.bool_)
     face_w_in_arr = vert_w_in[faces].mean(axis=1).astype(np.float32)
-    brow_y_max = float(anatomy.eye_mid[1] + 0.35 * anatomy.interocular_m)
-    chin_y_min = float(anatomy.chin_bottom_y + 0.006)
-    core_dyn_skin = (
-        topo.exterior_skin_faces
-        & (face_w_in_arr >= 0.80)
-        & (f_centers[:, 1] <= brow_y_max)
-        & (f_centers[:, 1] >= chin_y_min)
-        & (f_centers[:, 2] > float(anatomy.eye_mid[2]) - 0.015)
-    )
+    # Surgical mouth-only Reduced Blendshapes mask: strictly lips_tight + inner_mouth + teeth
+    # (~21k splats). Static exterior_skin MUST stay excluded because monocular dynamic video has
+    # zero static-skin RGB weight and would inject bumpy pore artifacts onto smooth P0 cheeks/nose.
     dynamic_blend_face_mask = (
-        (
-            topo.eyelid_faces
-            | topo.lips_tight_faces
-            | topo.inner_mouth_faces
-            | topo.teeth_faces
-            | core_dyn_skin
-        )
-        & (~topo.eyeball_faces)
-        & (topo.inner_mouth_faces | topo.teeth_faces | (face_w_in_arr >= 0.78))
+        (topo.lips_tight_faces | topo.inner_mouth_faces | topo.teeth_faces) & (~topo.eyeball_faces)
     ).astype(np.bool_)
 
     return OuterShellBundle(

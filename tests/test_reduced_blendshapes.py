@@ -13,6 +13,10 @@ from p1_training.outer_shell import (
     load_outer_shell_npz,
     save_outer_shell_npz,
 )
+from p1_training.train_gv import (
+    MAX_EFFECTIVE_BATCH_LR_SCALE,
+    compute_effective_batch_lr_scale,
+)
 from p1_training.web_codec import (
     ReducedBlendshapesData,
     decode_gvb1_bytes,
@@ -131,3 +135,23 @@ def test_outer_shell_dynamic_blend_face_mask_persistence_and_compat(tmp_path: Pa
     legacy_loaded = load_outer_shell_npz(legacy_path)
     assert legacy_loaded.dynamic_blend_face_mask.shape == (nf,)
     assert not np.any(legacy_loaded.dynamic_blend_face_mask)
+
+
+def test_effective_batch_lr_scale_monotonic_and_bounded() -> None:
+    """Verify batched orbit LR multiplier scales gently with sqrt(B_eff) and respects cap."""
+    s1 = compute_effective_batch_lr_scale(1)
+    s2 = compute_effective_batch_lr_scale(2)
+    s4 = compute_effective_batch_lr_scale(4)
+    s8 = compute_effective_batch_lr_scale(8)
+    assert s1 == 1.0
+    assert 1.20 < s2 < 1.28
+    assert s2 < s4 <= MAX_EFFECTIVE_BATCH_LR_SCALE
+    assert s8 == MAX_EFFECTIVE_BATCH_LR_SCALE
+
+
+def test_outer_shell_source_locks_dynamic_blend_mask_to_mouth_only() -> None:
+    """Guard against re-introducing static exterior_skin faces into dynamic_blend_face_mask."""
+    src_path = Path(__file__).resolve().parents[1] / "src" / "p1_training" / "outer_shell.py"
+    src = src_path.read_text(encoding="utf-8")
+    assert "core_dyn_skin" not in src
+    assert "topo.lips_tight_faces | topo.inner_mouth_faces | topo.teeth_faces" in src

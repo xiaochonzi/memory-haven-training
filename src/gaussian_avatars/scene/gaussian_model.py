@@ -243,13 +243,16 @@ class GaussianModel:
         progress = min(1.0, max(0.0, float(iteration) / float(getattr(self, "_attr_lr_max_steps", 24000))))
         attr_mult = 0.25 + 0.75 * 0.5 * (1.0 + np.cos(np.pi * progress))
         xyz_lr = None
-        for param_group in self.optimizer.param_groups:
-            name = param_group["name"]
-            if name == "xyz":
-                xyz_lr = self.xyz_scheduler_args(iteration)
-                param_group['lr'] = xyz_lr
-            elif name in getattr(self, "_attr_lr_base", {}):
-                param_group['lr'] = self._attr_lr_base[name] * attr_mult
+        for opt in (self.optimizer, getattr(self, "bs_optimizer", None)):
+            if opt is None:
+                continue
+            for param_group in opt.param_groups:
+                name = param_group["name"]
+                if name == "xyz":
+                    xyz_lr = self.xyz_scheduler_args(iteration)
+                    param_group['lr'] = xyz_lr
+                elif name in getattr(self, "_attr_lr_base", {}):
+                    param_group['lr'] = self._attr_lr_base[name] * attr_mult
         return xyz_lr
 
     def construct_list_of_attributes(self):
@@ -372,24 +375,27 @@ class GaussianModel:
 
     def _prune_optimizer(self, mask):
         optimizable_tensors = {}
-        for group in self.optimizer.param_groups:
-            # rule out parameters that are not properties of gaussians
-            if len(group["params"]) != 1 or group["params"][0].shape[0] != mask.shape[0]:
+        for opt in (self.optimizer, getattr(self, "bs_optimizer", None)):
+            if opt is None:
                 continue
+            for group in opt.param_groups:
+                # rule out parameters that are not properties of gaussians
+                if len(group["params"]) != 1 or group["params"][0].shape[0] != mask.shape[0]:
+                    continue
 
-            stored_state = self.optimizer.state.get(group['params'][0], None)
-            if stored_state is not None:
-                stored_state["exp_avg"] = stored_state["exp_avg"][mask]
-                stored_state["exp_avg_sq"] = stored_state["exp_avg_sq"][mask]
+                stored_state = opt.state.get(group['params'][0], None)
+                if stored_state is not None:
+                    stored_state["exp_avg"] = stored_state["exp_avg"][mask]
+                    stored_state["exp_avg_sq"] = stored_state["exp_avg_sq"][mask]
 
-                del self.optimizer.state[group['params'][0]]
-                group["params"][0] = nn.Parameter((group["params"][0][mask].requires_grad_(True)))
-                self.optimizer.state[group['params'][0]] = stored_state
+                    del opt.state[group['params'][0]]
+                    group["params"][0] = nn.Parameter((group["params"][0][mask].requires_grad_(True)))
+                    opt.state[group['params'][0]] = stored_state
 
-                optimizable_tensors[group["name"]] = group["params"][0]
-            else:
-                group["params"][0] = nn.Parameter(group["params"][0][mask].requires_grad_(True))
-                optimizable_tensors[group["name"]] = group["params"][0]
+                    optimizable_tensors[group["name"]] = group["params"][0]
+                else:
+                    group["params"][0] = nn.Parameter(group["params"][0][mask].requires_grad_(True))
+                    optimizable_tensors[group["name"]] = group["params"][0]
         return optimizable_tensors
 
     def _aux_append(self, selected_mask, repeat=1, relax_core_anchor=False):
@@ -417,11 +423,15 @@ class GaussianModel:
             if repeat > 1:
                 new_rows = new_rows.repeat(repeat, *([1] * (val.dim() - 1)))
             self.point_aux[key] = torch.cat((val, new_rows), dim=0)
+        if hasattr(self, "_refresh_bs_active_idx"):
+            self._refresh_bs_active_idx()
 
     def _aux_prune(self, valid_points_mask):
         """Keep aux rows of surviving points."""
         for key, val in list(self.point_aux.items()):
             self.point_aux[key] = val[valid_points_mask]
+        if hasattr(self, "_refresh_bs_active_idx"):
+            self._refresh_bs_active_idx()
 
     def densify_allowed_mask(self):
         """Points whose bound face is still below its densification cap (all True if no cap)."""
@@ -466,27 +476,30 @@ class GaussianModel:
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
-        for group in self.optimizer.param_groups:
-            # rule out parameters that are not properties of gaussians
-            if group["name"] not in tensors_dict:
+        for opt in (self.optimizer, getattr(self, "bs_optimizer", None)):
+            if opt is None:
                 continue
-            
-            assert len(group["params"]) == 1
-            extension_tensor = tensors_dict[group["name"]]
-            stored_state = self.optimizer.state.get(group['params'][0], None)
-            if stored_state is not None:
+            for group in opt.param_groups:
+                # rule out parameters that are not properties of gaussians
+                if group["name"] not in tensors_dict:
+                    continue
 
-                stored_state["exp_avg"] = torch.cat((stored_state["exp_avg"], torch.zeros_like(extension_tensor)), dim=0)
-                stored_state["exp_avg_sq"] = torch.cat((stored_state["exp_avg_sq"], torch.zeros_like(extension_tensor)), dim=0)
+                assert len(group["params"]) == 1
+                extension_tensor = tensors_dict[group["name"]]
+                stored_state = opt.state.get(group['params'][0], None)
+                if stored_state is not None:
 
-                del self.optimizer.state[group['params'][0]]
-                group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
-                self.optimizer.state[group['params'][0]] = stored_state
+                    stored_state["exp_avg"] = torch.cat((stored_state["exp_avg"], torch.zeros_like(extension_tensor)), dim=0)
+                    stored_state["exp_avg_sq"] = torch.cat((stored_state["exp_avg_sq"], torch.zeros_like(extension_tensor)), dim=0)
 
-                optimizable_tensors[group["name"]] = group["params"][0]
-            else:
-                group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
-                optimizable_tensors[group["name"]] = group["params"][0]
+                    del opt.state[group['params'][0]]
+                    group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
+                    opt.state[group['params'][0]] = stored_state
+
+                    optimizable_tensors[group["name"]] = group["params"][0]
+                else:
+                    group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
+                    optimizable_tensors[group["name"]] = group["params"][0]
 
         return optimizable_tensors
 
@@ -612,6 +625,28 @@ class GaussianModel:
         if raw_grad is None:
             return
         ndc_scale = getattr(viewspace_point_tensor, "_ndc_scale", None)
+        packed_gids = getattr(viewspace_point_tensor, "_packed_gaussian_ids", None)
+        if packed_gids is not None:
+            bsz = int(getattr(viewspace_point_tensor, "_packed_batch_size", 1))
+            packed_vis = getattr(viewspace_point_tensor, "_packed_vis", None)
+            inner_m = packed_gids < n_inner
+            if packed_vis is not None:
+                inner_m = inner_m & packed_vis
+            if inner_m.any():
+                g_ids = packed_gids[inner_m].to(dtype=torch.long)
+                grad_xy = raw_grad[inner_m, :2] * float(bsz)
+                if ndc_scale is not None:
+                    sx, sy = ndc_scale
+                    gnorm = torch.hypot(grad_xy[:, 0] * sx, grad_xy[:, 1] * sy)
+                else:
+                    gnorm = torch.norm(grad_xy, dim=-1)
+                self.xyz_gradient_accum.index_add_(0, g_ids, gnorm.unsqueeze(-1))
+                self.denom.index_add_(
+                    0,
+                    g_ids,
+                    torch.ones((g_ids.shape[0], 1), dtype=self.denom.dtype, device=self.denom.device),
+                )
+            return
         if raw_grad.ndim == 3 and raw_grad.shape[0] > 1:
             bsz = int(raw_grad.shape[0])
             grad_xy = raw_grad[:, :n_inner, :2] * float(bsz)
