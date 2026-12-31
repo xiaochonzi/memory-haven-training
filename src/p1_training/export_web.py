@@ -406,10 +406,11 @@ def calibrate_dual_axis_gaze_from_composited_eyes(
         return fallback_eyes_pose.astype(np.float32).copy()
 
     n_expr = min(int(expr_dirs.shape[0]), int(len(neutral_expr)))
+    expr_dirs_3d = expr_dirs[:n_expr].astype(np.float64).reshape(n_expr, len(v_shaped_fixed), 3)
     v_expr = v_shaped_fixed.astype(np.float64) + np.einsum(
         "e,evk->vk",
         neutral_expr[:n_expr].astype(np.float64),
-        expr_dirs[:n_expr].astype(np.float64),
+        expr_dirs_3d,
     )
     v_world0 = v_expr + canonical_translation.astype(np.float64).reshape(1, 3)
     f_centers, f_mats, f_scales = compute_triangle_frames(v_world0, base_faces)
