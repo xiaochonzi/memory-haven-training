@@ -1010,13 +1010,13 @@ def build_submental_chin_seal_splats(
     lip_mid_y = float(0.5 * (v_world0[list(LIP_INSIDE_RING_UPPER_VIDS), 1].max() + lip_bot_y))
     lip_cx = float(0.5 * (lip_v[:, 0].min() + lip_v[:, 0].max()))
 
-    jaw_v_mask = (lbs_weights[: len(v_world0), 2] > 0.35) & (
-        np.abs(v_world0[:, 0] - lip_cx) < 0.030
-    )
+    n_lbs = min(len(v_world0), len(lbs_weights))
+    v_lbs = v_world0[:n_lbs]
+    jaw_v_mask = (lbs_weights[:n_lbs, 2] > 0.35) & (np.abs(v_lbs[:, 0] - lip_cx) < 0.030)
     chin_bot_y = (
-        float(v_world0[jaw_v_mask, 1].min()) if np.any(jaw_v_mask) else float(lip_bot_y - 0.045)
+        float(v_lbs[jaw_v_mask, 1].min()) if np.any(jaw_v_mask) else float(lip_bot_y - 0.045)
     )
-    neck_z_min = float(v_world0[jaw_v_mask, 2].min() - 0.015) if np.any(jaw_v_mask) else -0.025
+    neck_z_min = float(v_lbs[jaw_v_mask, 2].min() - 0.015) if np.any(jaw_v_mask) else -0.025
     jaw_half_w = 0.068
 
     ex_is_ext_skin = np.zeros(len(existing_binding), dtype=np.bool_)
@@ -1226,11 +1226,11 @@ def sanitize_submental_dark_outliers(
     lip_lo_z_min = float(lip_v[:, 2].min())
     mentolabial_top_y = max(lip_bot_y + 0.008, lip_lo_top_y - 0.005)
     lip_cx = float(0.5 * (lip_v[:, 0].min() + lip_v[:, 0].max()))
-    jaw_v_mask = (lbs_weights[: len(v_world0), 2] > 0.35) & (
-        np.abs(v_world0[:, 0] - lip_cx) < 0.030
-    )
+    n_lbs = min(len(v_world0), len(lbs_weights))
+    v_lbs = v_world0[:n_lbs]
+    jaw_v_mask = (lbs_weights[:n_lbs, 2] > 0.35) & (np.abs(v_lbs[:, 0] - lip_cx) < 0.030)
     chin_bot_y = (
-        float(v_world0[jaw_v_mask, 1].min()) if np.any(jaw_v_mask) else float(lip_bot_y - 0.045)
+        float(v_lbs[jaw_v_mask, 1].min()) if np.any(jaw_v_mask) else float(lip_bot_y - 0.045)
     )
 
     inner_m = (binding >= 0) & (binding < n_base_f)
