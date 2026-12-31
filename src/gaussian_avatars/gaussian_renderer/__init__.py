@@ -284,13 +284,15 @@ def render(
             width=W,
             height=H,
             sh_degree=pc.active_sh_degree,
-            backgrounds=bg_color.unsqueeze(0),
+            backgrounds=None,
             packed=True,
             absgrad=False,
             eps2d=0.3,
         )
-        rendered_image = colors[0].permute(2, 0, 1)
         rendered_alpha = alphas[0].permute(2, 0, 1)
+        rendered_image = (
+            colors[0].permute(2, 0, 1) + (1.0 - rendered_alpha) * bg_color[:, None, None]
+        )
         means2d = meta["means2d"]
         if means2d.requires_grad:
             means2d.retain_grad()
@@ -467,13 +469,16 @@ def render_batch(
             width=W,
             height=H,
             sh_degree=pc.active_sh_degree,
-            backgrounds=bg_colors,
+            backgrounds=None,
             packed=True,
             absgrad=False,
             eps2d=0.3,
         )
-        rendered_images = colors.permute(0, 3, 1, 2)
         rendered_alphas = alphas.permute(0, 3, 1, 2)
+        rendered_images = (
+            colors.permute(0, 3, 1, 2)
+            + (1.0 - rendered_alphas) * bg_colors[:, :, None, None]
+        )
         means2d = meta["means2d"]
         if means2d.requires_grad:
             means2d.retain_grad()
