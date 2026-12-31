@@ -904,12 +904,15 @@ def training(
                         lpips_sharps, dtype=torch.float32, device=p_cat.device
                     )
                     with torch.amp.autocast("cuda", dtype=lpips_amp_dtype):
-                        lp_per = (
-                            lpips_criterion(p_cat, g_cat)
-                            .reshape(len(lpips_crops_p), -1)
-                            .mean(dim=1)
+                        lp_raw = lpips_criterion(p_cat, g_cat)
+                    if lp_raw.numel() == len(lpips_crops_p):
+                        losses["lpips"] = (
+                            lp_raw.reshape(-1).float() * w_vec
+                        ).mean() * LAMBDA_ORBIT_LPIPS
+                    else:
+                        losses["lpips"] = (
+                            lp_raw.mean().float() * w_vec.mean() * LAMBDA_ORBIT_LPIPS
                         )
-                    losses["lpips"] = (lp_per.float() * w_vec).mean() * LAMBDA_ORBIT_LPIPS
                 else:
                     lp_terms = []
                     for p_c, g_c, sh_w in zip(lpips_crops_p, lpips_crops_g, lpips_sharps):
